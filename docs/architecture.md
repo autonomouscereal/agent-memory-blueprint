@@ -14,6 +14,8 @@ through `asyncpg`. `agent_memory.py init` creates and migrates the schema;
 | `agent_memory_payload_archives` | The full redacted hook payload behind each event, zlib-compressed into `BYTEA`, keyed by event id, event UID and SHA-256. Search never reads this table. |
 | `agent_memory_spaces` | The project/topic namespaces, with optional parent space and description. |
 | `agent_memory_entities`, `_entity_mentions`, `_entity_edges` | A small entity graph. Explicit notes and document chunks populate it; high-volume hook events deliberately do not. |
+| `agent_memory_entity_edge_evidence` | The events that back each relation in `_entity_edges` (`relate --evidence-event-id`). A relation with enough evidence events, or a certified one, is confirmed. |
+| `agent_memory_certifications` | Events a person confirmed as facts (`certify`). Revoking sets `revoked_at` and keeps the row. A row trigger bumps the event's space mutation counter, so cached searches in that space are recomputed. |
 | `agent_memory_event_links` | Explicit links between events. |
 | `agent_memory_search_state`, `agent_memory_search_cache` | Revision counters maintained by triggers, plus cached result sets for repeated queries. |
 | `agent_memory_space_search_state` | Per-space insert and mutation counters, kept by row triggers on `agent_memory_events`. Cache entries are validated against these, so one space's writes leave other spaces' cached searches valid. |
@@ -70,6 +72,11 @@ lifecycle event. It reads the hook JSON from stdin.
    - Vector: up to 400 HNSW nearest neighbours, filtered by space, agent,
      event type, kind and tags, with pgvector's relaxed iterative scan and a
      tuple cap for filtered scans.
+   - Certified: the newest certified event ids from `agent_memory_certifications`,
+     then those rows by primary key under the same filters, so an old confirmed
+     fact is scored even when newer rows fill the other pools. These are two
+     plain queries, so no plan walks the events table to find them; with no
+     certifications the second query is skipped.
 2. **Rerank.** `0.68 x vector similarity + 0.22 x ts_rank_cd + 0.10 x trigram
    similarity`, plus a fixed bonus when every query term matches, so long
    documents are not buried by normalized ranks. Trigram similarity over a
@@ -77,6 +84,12 @@ lifecycle event. It reads the hook JSON from stdin.
    computed for candidates within 0.10 of the top results on the other parts.
    Results under 0.18 are dropped, and identifier-like queries need lexical or
    trigram evidence, so a random vector neighbour can't pose as a match.
+   A certified event then gets `AGENT_MEMORY_CERTIFIED_BONUS` (0.20) added,
+   only when its score without the bonus (`base_score`) reaches the 0.18
+   floor. The partial-score pruning uses a lower bound (bonus only when the
+   floor is already reached) and an upper bound (trigram at 0.10, bonus when
+   the floor is still reachable), so the bonus never drops a row that belongs
+   in the top results.
 
 Search runs with `work_mem` 64 MB (exact GIN bitmaps need no recheck), no
 parallel workers (a 64 MB container `/dev/shm` can't hold a parallel bitmap

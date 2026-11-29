@@ -27,13 +27,21 @@ python $MEMORY_HOME/agent_memory.py trace --event-id <id> --content-only --limit
 python $MEMORY_HOME/agent_memory.py add --agent ClaudeCode --space "workspace/my-project" --memory-kind decision --content "Why we chose X"
 python $MEMORY_HOME/agent_memory.py --json audit --agent ClaudeCode --limit 20
 python $MEMORY_HOME/agent_memory.py spaces
+python $MEMORY_HOME/agent_memory.py --json certify --event-id <id> --by <person> --note "how it was checked"   # confirmed fact
+python $MEMORY_HOME/agent_memory.py --json relate --space "workspace/my-project" --source A --relation causes --target B --evidence-event-id <id>
+python $MEMORY_HOME/agent_memory.py --json graph A --space "workspace/my-project" --confirmed-only
 ```
+
+Certified events rank above unconfirmed ones of similar relevance in `search`
+(`certified: true` in the result). A relation is confirmed once two separate
+events back it, or one certified event does.
 
 ## Rules
 
 - Search the current project's space first. `--all-spaces` is a deliberate choice, not the default habit.
 - Memory is guidance, not truth. Current files, current user instructions and live checks win over anything recalled.
 - `search` is for recall; `grep` is for exact strings, IDs and paths.
+- Only certify an event a person actually confirmed, and pass that person in `--by`. An agent's own conclusion is not a certification.
 - Raw SQL with `asyncpg` only. Do not add an ORM, SQLAlchemy, Pydantic, SQLite or a second vector store.
 - Never commit `.env`, `logs/`, spooled payloads, exports or database dumps.
 - Never put the database password in a hook command line.

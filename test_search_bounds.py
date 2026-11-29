@@ -86,16 +86,21 @@ def scored(row_id, score, **extra):
 
 
 def base_rules(max_id=1000, cache_row=None, state=None, text_recent=(), text_older=(), vector=(), partial=None,
-               score_rows=None, in_range=None):
+               score_rows=None, in_range=None, certifications=True, certified=()):
     state = state or {"inserted_rows": 50, "mutation_revision": 0}
     partial = partial if partial is not None else []
     score_rows = score_rows if score_rows is not None else []
     rules = [
         ("COALESCE(max(id), 0)", max_id),
         ("to_regclass('public.agent_memory_space_search_state') IS NOT NULL", True),
+        # tables_present(): the certifications table added by a newer init.
+        ("unnest($1::TEXT[]) AS name", certifications),
         ("FROM agent_memory_space_search_state", state),
         ("FROM agent_memory_search_cache cache", cache_row),
         ("SELECT count(*)", in_range),
+        # The certified leg: ids from the certifications table, then those rows by primary key.
+        ("FROM agent_memory_certifications WHERE revoked_at IS NULL", lambda args: [{"event_id": i} for i in certified]),
+        ("WHERE id = ANY($1::BIGINT[])", lambda args: [{"id": i} for i in args[0]]),
         # The older pass in a space (bitmap scans only); it ends like the recent pass.
         ("AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $4", lambda args: [{"id": i} for i in text_older]),
         ("ORDER BY id DESC LIMIT $4", lambda args: [{"id": i} for i in text_recent]),

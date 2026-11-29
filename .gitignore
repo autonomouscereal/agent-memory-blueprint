@@ -26,6 +26,8 @@
 !test_spool_writer.py
 !test_search_bounds.py
 !test_search_live.py
+!test_certified_facts.py
+!test_certified_live.py
 
 !docs/
 !docs/*.md

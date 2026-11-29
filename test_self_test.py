@@ -14,8 +14,11 @@ class SelfTestTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_memory, "self_test_schema_async", AsyncMock(return_value={"ok": True})),
             patch.object(agent_memory, "add_event_async", AsyncMock(return_value={"id": 1})) as insert,
             patch.object(agent_memory, "relate_entities_async", AsyncMock(return_value={"id": 2})) as relate,
-            patch.object(agent_memory, "search_events_async", AsyncMock(side_effect=[[{"content": sentinel}], []])) as search,
-            patch.object(agent_memory, "graph_neighbors_async", AsyncMock(return_value=[{"id": 2}])) as graph,
+            patch.object(agent_memory, "certify_event_async", AsyncMock(return_value={"ok": True})) as certify,
+            patch.object(agent_memory, "search_events_async",
+                         AsyncMock(side_effect=[[{"content": sentinel, "certified": True}], []])) as search,
+            patch.object(agent_memory, "graph_neighbors_async",
+                         AsyncMock(return_value=[{"id": 2, "confirmed": True}])) as graph,
         ):
             result = await agent_memory.self_test_async()
         initialize.assert_not_awaited()
@@ -26,7 +29,26 @@ class SelfTestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(search.await_count, 2)
         self.assertTrue(all(call.kwargs["space"] == "self-test-alpha" for call in search.await_args_list))
         relate.assert_awaited_once()
+        # Both self-test events back the relation, and the sentinel is certified.
+        self.assertEqual(relate.await_args.kwargs["evidence_event_ids"], [1, 1])
+        certify.assert_awaited_once()
+        self.assertEqual(certify.await_args.args, (1,))
         graph.assert_awaited_once()
+
+    async def test_self_test_fails_when_the_sentinel_is_not_certified_in_search(self):
+        sentinel = "AGENT_MEMORY_SELF_TEST_20260512 asyncpg cpu embedder postgres semantic audit trace"
+        with (
+            patch.object(agent_memory, "self_test_schema_async", AsyncMock(return_value={"ok": True})),
+            patch.object(agent_memory, "add_event_async", AsyncMock(return_value={"id": 1})),
+            patch.object(agent_memory, "relate_entities_async", AsyncMock(return_value={"id": 2})),
+            patch.object(agent_memory, "certify_event_async", AsyncMock(return_value={"ok": True})),
+            patch.object(agent_memory, "search_events_async", AsyncMock(side_effect=[[{"content": sentinel}], []])),
+            patch.object(agent_memory, "graph_neighbors_async",
+                         AsyncMock(return_value=[{"id": 2, "confirmed": True}])),
+        ):
+            result = await agent_memory.self_test_async()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["certified_found"])
 
     async def test_missing_schema_fails_before_writes_and_cli_returns_failure(self):
         connection = AsyncMock()

@@ -91,6 +91,14 @@ MAX_SEARCH_CANDIDATES = 2000
 # keep reading their own v2 keys, so the two never mix.
 SEARCH_CACHE_VERSION = "hybrid-v3-space"
 DEFAULT_MIN_SEARCH_SCORE = float(os.getenv("AGENT_MEMORY_MIN_SEARCH_SCORE", "0.18"))
+# Certified facts (agent_memory_certifications): an event a person signed off
+# on gets this much added to its search score. The score floor is applied to
+# the score without it, so certification reorders relevant results and never
+# lets an unrelated row in.
+DEFAULT_CERTIFIED_BONUS = 0.20
+# A relation (agent_memory_entity_edges) counts as confirmed when this many
+# separate events back it, or when one of its evidence events is certified.
+DEFAULT_EDGE_MIN_EVIDENCE = 2
 MAX_INDEXED_CONTENT_CHARS = max(10000, int(os.getenv("AGENT_MEMORY_MAX_INDEXED_CONTENT_CHARS", "180000")))
 DEFAULT_SPACE = os.getenv("AGENT_MEMORY_SPACE", "global").strip() or "global"
 DEFAULT_DB = {
@@ -336,6 +344,28 @@ def env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
     except ValueError:
         value = default
     return max(minimum, min(value, maximum))
+
+
+def certified_search_bonus() -> float:
+    """Score added to a certified event in search (AGENT_MEMORY_CERTIFIED_BONUS, 0-1)."""
+    try:
+        value = float(os.getenv("AGENT_MEMORY_CERTIFIED_BONUS", str(DEFAULT_CERTIFIED_BONUS)))
+    except ValueError:
+        value = DEFAULT_CERTIFIED_BONUS
+    return max(0.0, min(value, 1.0))
+
+
+def edge_min_evidence() -> int:
+    """Evidence events that confirm a relation (AGENT_MEMORY_EDGE_MIN_EVIDENCE)."""
+    return env_int("AGENT_MEMORY_EDGE_MIN_EVIDENCE", DEFAULT_EDGE_MIN_EVIDENCE, minimum=1, maximum=1000)
+
+
+async def tables_present(conn: asyncpg.Connection, *names: str) -> bool:
+    """True when every named public table exists (tables added by a newer init)."""
+    return bool(await conn.fetchval(
+        "SELECT bool_and(to_regclass('public.' || name) IS NOT NULL) FROM unnest($1::TEXT[]) AS name",
+        list(names),
+    ))
 
 
 def scope_filters(
@@ -592,8 +622,10 @@ def search_cache_key(
     min_score: float,
     candidate_limit: int,
     phrase_candidates: bool,
+    certified_bonus: float | None = None,
 ) -> str:
     cache_spec = {
+        "certified_bonus": certified_search_bonus() if certified_bonus is None else certified_bonus,
         "version": SEARCH_CACHE_VERSION,
         "query": query,
         "limit": limit,
@@ -1251,6 +1283,81 @@ async def init_db_async(*, recount_spaces: bool = False) -> dict[str, Any]:
             )
             """,
         )
+        # Certified facts: a person signed off on an event. Revoking keeps the
+        # row (revoked_at), so who certified what stays auditable.
+        await _execute_ddl(
+            conn,
+            """
+            CREATE TABLE IF NOT EXISTS agent_memory_certifications (
+                event_id BIGINT PRIMARY KEY REFERENCES agent_memory_events(id) ON DELETE CASCADE,
+                certified_by TEXT NOT NULL,
+                certified_note TEXT,
+                certified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                revoked_at TIMESTAMPTZ,
+                revoked_by TEXT
+            )
+            """,
+        )
+        # Events that back a relation. A relation with enough of them, or with
+        # a certified one, is confirmed; the rest are unconfirmed guesses.
+        await _execute_ddl(
+            conn,
+            """
+            CREATE TABLE IF NOT EXISTS agent_memory_entity_edge_evidence (
+                edge_id BIGINT NOT NULL REFERENCES agent_memory_entity_edges(id) ON DELETE CASCADE,
+                event_id BIGINT NOT NULL REFERENCES agent_memory_events(id) ON DELETE CASCADE,
+                evidence_note TEXT,
+                added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (edge_id, event_id)
+            )
+            """,
+        )
+        # A certification changes search scores, so it must invalidate cached
+        # results for its event's space like an event update does.
+        await _execute_ddl(
+            conn,
+            """
+            CREATE OR REPLACE FUNCTION agent_memory_certification_mutation()
+            RETURNS TRIGGER
+            LANGUAGE plpgsql
+            AS $$
+            DECLARE
+                target_space TEXT;
+            BEGIN
+                SELECT space INTO target_space
+                FROM agent_memory_events
+                WHERE id = CASE WHEN TG_OP = 'DELETE' THEN OLD.event_id ELSE NEW.event_id END;
+                IF target_space IS NOT NULL THEN
+                    INSERT INTO agent_memory_space_search_state AS state (space, mutation_revision, updated_at)
+                    VALUES (target_space, 1, NOW())
+                    ON CONFLICT (space) DO UPDATE SET
+                        mutation_revision = state.mutation_revision + 1,
+                        updated_at = NOW();
+                END IF;
+                RETURN NULL;
+            END;
+            $$
+            """,
+        )
+        await _execute_ddl(
+            conn,
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgname = 'agent_memory_certifications_mutation_trg'
+                      AND tgrelid = 'agent_memory_certifications'::regclass
+                ) THEN
+                    CREATE TRIGGER agent_memory_certifications_mutation_trg
+                    AFTER INSERT OR UPDATE OR DELETE ON agent_memory_certifications
+                    FOR EACH ROW
+                    EXECUTE FUNCTION agent_memory_certification_mutation();
+                END IF;
+            END;
+            $$
+            """,
+        )
         ddl = [
             """
             CREATE INDEX IF NOT EXISTS agent_memory_events_space_created_idx
@@ -1308,6 +1415,10 @@ async def init_db_async(*, recount_spaces: bool = False) -> dict[str, Any]:
             """
             CREATE INDEX IF NOT EXISTS agent_memory_event_links_source_idx
             ON agent_memory_event_links (source_event_id, link_type)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS agent_memory_entity_edge_evidence_event_idx
+            ON agent_memory_entity_edge_evidence (event_id)
             """,
             """
             CREATE INDEX IF NOT EXISTS agent_memory_payload_archives_event_idx
@@ -1991,16 +2102,25 @@ async def hybrid_search_rows(
     lower_id: int = 0,
     use_phrase_candidates: bool = False,
     vector_enabled: bool = True,
+    certifications: bool = False,
+    certified_bonus: float = 0.0,
+    min_score: float = -1.0,
 ) -> list[Any]:
     """Collect bounded candidates leg by leg, then blend-score at most a few hundred rows.
 
     Legs, each under its own timeout (SearchBudget):
     - full text: the newest [text_pool] matches, ranked by ts_rank_cd, top [candidate_limit];
     - vector: HNSW nearest neighbours (relaxed iterative scan, ef_search = candidate_limit);
-    - phrase (opt-in): the newest ILIKE matches.
+    - phrase (opt-in): the newest ILIKE matches;
+    - certified (when the table exists): the newest certified events in scope,
+      so an old confirmed fact is scored even when newer rows fill the other pools.
     With lower_id > 0 every leg is limited to ids in (lower_id, upper_id]: a
     cached result then scores only the rows written since, and the vector leg
     sorts that range exactly, since HNSW cannot serve an id range.
+
+    Each scored row carries base_score (the blended score) and score
+    (base_score plus certified_bonus for a certified event); callers apply the
+    score floor to base_score.
     """
     delta = lower_id > 0
     candidate_ids: dict[int, None] = {}
@@ -2065,40 +2185,98 @@ async def hybrid_search_rows(
         )
         candidate_ids.update(dict.fromkeys(phrase_ids))
 
+    if certifications:
+        # Two plain queries, so no plan can walk the events table to find
+        # them: the newest certified ids from the small certifications table,
+        # then those rows by primary key under the usual scope filters.
+        cert_rows = await budget.fetch(
+            conn,
+            "certified_ids",
+            """
+            SELECT event_id
+            FROM agent_memory_certifications WHERE revoked_at IS NULL
+              AND event_id > $1 AND event_id <= $2
+            ORDER BY event_id DESC
+            LIMIT $3
+            """,
+            lower_id, upper_id, env_int("AGENT_MEMORY_CERTIFIED_POOL", 5000, minimum=1, maximum=100000),
+        )
+        cert_ids = [int(row["event_id"]) for row in cert_rows or []]
+        if cert_ids:
+            conditions, values = scope_filters(3, **scope)
+            rows = await budget.fetch(
+                conn,
+                "certified",
+                f"""
+                SELECT id
+                FROM agent_memory_events
+                WHERE {" AND ".join(["id = ANY($1::BIGINT[])", *conditions])}
+                ORDER BY id DESC
+                LIMIT $2
+                """,
+                cert_ids, candidate_limit, *values,
+            )
+            candidate_ids.update(dict.fromkeys(int(row["id"]) for row in rows or []))
+
     if not candidate_ids:
         return []
+    # A certified event gets certified_bonus added, but only when its own score
+    # reaches the floor (min_score): certification reorders relevant rows and
+    # never lifts an unrelated one into the results or a result slot.
+    if certifications:
+        cert_join = "LEFT JOIN agent_memory_certifications cert ON cert.event_id = e.id AND cert.revoked_at IS NULL"
+        cert_columns = ("cert.event_id IS NOT NULL AS certified, cert.certified_by, cert.certified_at, "
+                        "cert.certified_note")
+    else:
+        cert_join = ""
+        cert_columns = ("FALSE AS certified, NULL::TEXT AS certified_by, NULL::TIMESTAMPTZ AS certified_at, "
+                        "NULL::TEXT AS certified_note")
     # Trigram similarity over a whole TOASTed content is the costly part of the
     # blended score (about 1-1.5 s for 800 candidates). It adds at most 0.10,
     # so a row whose other parts score more than 0.10 under the [limit]-th best
     # cannot reach the top. Score those parts first, then the full score only
     # for rows that still can. The cap only matters for very flat score lists.
+    # partial_score is a lower bound of the full score and partial_upper an
+    # upper bound (trigram at its 0.10 maximum, and the bonus whenever the floor
+    # is still reachable).
     partial_rows = await budget.fetch(
         conn,
         "partial_score",
-        """
+        f"""
         WITH q AS (SELECT plainto_tsquery('english', $1) AS tsq, $2::VECTOR AS emb)
         SELECT
-            e.id,
-            (1 - (e.embedding <=> (SELECT emb FROM q))) * 0.68
-            + ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) * 0.22
-            + CASE WHEN e.search_vector @@ (SELECT tsq FROM q) THEN 0.18 ELSE 0.0 END AS partial_score
-        FROM agent_memory_events e
-        WHERE e.id = ANY($3::BIGINT[])
+            s.id,
+            s.base + CASE WHEN s.certified AND s.base >= $5 THEN $4::FLOAT8 ELSE 0.0 END AS partial_score,
+            s.base + 0.10 + CASE WHEN s.certified AND s.base + 0.10 >= $5 THEN $4::FLOAT8 ELSE 0.0 END AS partial_upper
+        FROM (
+            SELECT
+                e.id,
+                (1 - (e.embedding <=> (SELECT emb FROM q))) * 0.68
+                + ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) * 0.22
+                + CASE WHEN e.search_vector @@ (SELECT tsq FROM q) THEN 0.18 ELSE 0.0 END AS base,
+                {cert_columns}
+            FROM agent_memory_events e
+            {cert_join}
+            WHERE e.id = ANY($3::BIGINT[])
+        ) s
         """,
-        query, qvec, list(candidate_ids),
+        query, qvec, list(candidate_ids), certified_bonus, min_score,
     )
     if partial_rows is not None:
-        partial = sorted(
-            ((float(row["partial_score"] or 0.0), int(row["id"])) for row in partial_rows), reverse=True,
-        )
-        if len(partial) > limit:
-            cutoff = partial[limit - 1][0] - 0.10
+        bounds = []
+        for row in partial_rows:
+            lower = float(row["partial_score"] or 0.0)
+            upper = row.get("partial_upper")
+            bounds.append((lower, lower + 0.10 if upper is None else float(upper), int(row["id"])))
+        if len(bounds) > limit:
+            cutoff = sorted((lower for lower, _upper, _row_id in bounds), reverse=True)[limit - 1]
             keep_max = env_int("AGENT_MEMORY_SEARCH_SCORE_POOL", max(100, limit * 10), minimum=limit, maximum=2000)
-            candidate_ids = dict.fromkeys(row_id for score, row_id in partial[:keep_max] if score >= cutoff)
+            by_upper = sorted(bounds, key=lambda item: (item[1], item[2]), reverse=True)
+            candidate_ids = dict.fromkeys(row_id for _lower, upper, row_id in by_upper[:keep_max] if upper >= cutoff)
     rows = await budget.fetch(
         conn,
         "score",
-        """
+        f"""
         WITH q AS (
             SELECT
                 plainto_tsquery('english', $1) AS tsq,
@@ -2106,25 +2284,32 @@ async def hybrid_search_rows(
                 $1::TEXT AS raw_query
         )
         SELECT
-            e.id, e.created_at, e.space, e.session_id, e.agent, e.event_type, e.memory_kind, e.role, e.source,
-            e.summary, e.tags, e.metadata - 'raw_payload' AS metadata,
-            left(e.content, 2400) AS content,
-            1 - (e.embedding <=> (SELECT emb FROM q)) AS semantic_score,
-            ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) AS text_score,
-            similarity(e.content, (SELECT raw_query FROM q)) AS trigram_score,
-            e.search_vector @@ (SELECT tsq FROM q) AS lexical_match,
-            (
-                (1 - (e.embedding <=> (SELECT emb FROM q))) * 0.68
-                + ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) * 0.22
-                + similarity(e.content, (SELECT raw_query FROM q)) * 0.10
-                + CASE WHEN e.search_vector @@ (SELECT tsq FROM q) THEN 0.18 ELSE 0.0 END
-            ) AS score
-        FROM agent_memory_events e
-        WHERE e.id = ANY($3::BIGINT[])
-        ORDER BY score DESC, e.created_at DESC, e.id DESC
+            s.*,
+            s.base_score + CASE WHEN s.certified AND s.base_score >= $6 THEN $5::FLOAT8 ELSE 0.0 END AS score
+        FROM (
+            SELECT
+                e.id, e.created_at, e.space, e.session_id, e.agent, e.event_type, e.memory_kind, e.role, e.source,
+                e.summary, e.tags, e.metadata - 'raw_payload' AS metadata,
+                left(e.content, 2400) AS content,
+                1 - (e.embedding <=> (SELECT emb FROM q)) AS semantic_score,
+                ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) AS text_score,
+                similarity(e.content, (SELECT raw_query FROM q)) AS trigram_score,
+                e.search_vector @@ (SELECT tsq FROM q) AS lexical_match,
+                (
+                    (1 - (e.embedding <=> (SELECT emb FROM q))) * 0.68
+                    + ts_rank_cd(e.search_vector, (SELECT tsq FROM q)) * 0.22
+                    + similarity(e.content, (SELECT raw_query FROM q)) * 0.10
+                    + CASE WHEN e.search_vector @@ (SELECT tsq FROM q) THEN 0.18 ELSE 0.0 END
+                ) AS base_score,
+                {cert_columns}
+            FROM agent_memory_events e
+            {cert_join}
+            WHERE e.id = ANY($3::BIGINT[])
+        ) s
+        ORDER BY score DESC, s.created_at DESC, s.id DESC
         LIMIT $4
         """,
-        query, qvec, list(candidate_ids), limit,
+        query, qvec, list(candidate_ids), limit, certified_bonus, min_score,
     )
     return rows or []
 
@@ -2160,6 +2345,7 @@ async def search_events_async(
         and bool(re.search(r"\s", query.strip()))
     )
     vector_enabled = env_flag("AGENT_MEMORY_SEARCH_VECTOR", True)
+    certified_bonus = certified_search_bonus()
 
     threshold = DEFAULT_MIN_SEARCH_SCORE if min_score is None else max(-1.0, min(float(min_score), 1.0))
     cache_key = search_cache_key(
@@ -2174,6 +2360,7 @@ async def search_events_async(
         min_score=threshold,
         candidate_limit=candidate_limit,
         phrase_candidates=use_phrase_candidates,
+        certified_bonus=certified_bonus,
     )
     identifier_query = bool(re.fullmatch(r"[A-Za-z0-9_.:/-]{8,}", query.strip()))
 
@@ -2181,7 +2368,9 @@ async def search_events_async(
         selected: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
-            if float(item.get("score") or 0.0) < threshold:
+            # The floor applies to the score without the certified bonus.
+            floor_score = item.get("base_score", item.get("score"))
+            if float(floor_score or 0.0) < threshold:
                 continue
             if identifier_query and float(item.get("text_score") or 0.0) <= 0.0 and float(item.get("trigram_score") or 0.0) < 0.20:
                 continue
@@ -2231,6 +2420,8 @@ async def search_events_async(
             current_max_event_id = int(
                 await conn.fetchval("SELECT COALESCE(max(id), 0) FROM agent_memory_events") or 0
             )
+            # Older schemas (before init added certifications) search as before.
+            certifications = await tables_present(conn, "agent_memory_certifications")
             cache_available = search_cache_enabled() and bool(
                 await conn.fetchval(
                     """
@@ -2290,6 +2481,9 @@ async def search_events_async(
                                 lower_id=cached_max_event_id,
                                 use_phrase_candidates=use_phrase_candidates,
                                 vector_enabled=vector_enabled,
+                                certifications=certifications,
+                                certified_bonus=certified_bonus,
+                                min_score=threshold,
                             )
                             merged_results = merge_results(
                                 restore_cached_search_results(cached["results"]),
@@ -2314,6 +2508,9 @@ async def search_events_async(
                 upper_id=current_max_event_id,
                 use_phrase_candidates=use_phrase_candidates,
                 vector_enabled=vector_enabled,
+                certifications=certifications,
+                certified_bonus=certified_bonus,
+                min_score=threshold,
             )
             results = filtered_results(rows)
             # An answer with a skipped leg is still returned, but not cached,
@@ -3597,61 +3794,252 @@ async def relate_entities_async(
     space: str = "",
     description: str = "",
     metadata: dict[str, Any] | None = None,
+    evidence_event_ids: list[int] | None = None,
+    evidence_note: str = "",
 ) -> dict[str, Any]:
+    """Create or update a relation, and attach the events that back it.
+
+    Calling it again for the same source, relation and target adds evidence to
+    the same edge. Missing evidence events fail the call before anything is
+    written.
+    """
     space = normalize_space(space)
+    evidence_ids = sorted({int(event_id) for event_id in evidence_event_ids or [] if int(event_id) > 0})
     conn = await connect()
     try:
-        await ensure_space_async(space, conn=conn)
-        source_id = await upsert_entity_async(space, source, conn=conn)
-        target_id = await upsert_entity_async(space, target, conn=conn)
-        if not source_id or not target_id:
-            return {"ok": False, "error": "source and target are required"}
-        row = await conn.fetchrow(
-            """
-            INSERT INTO agent_memory_entity_edges (
-                space, source_entity_id, target_entity_id, relation, description, metadata
+        if evidence_ids:
+            if not await tables_present(conn, "agent_memory_entity_edge_evidence"):
+                return {"ok": False, "error": "relation evidence needs a newer schema: run python agent_memory.py init"}
+            found = await conn.fetch("SELECT id FROM agent_memory_events WHERE id = ANY($1::BIGINT[])", evidence_ids)
+            missing = sorted(set(evidence_ids) - {int(row["id"]) for row in found})
+            if missing:
+                return {"ok": False, "error": "evidence events not found", "missing_event_ids": missing}
+        async with conn.transaction():
+            await ensure_space_async(space, conn=conn)
+            source_id = await upsert_entity_async(space, source, conn=conn)
+            target_id = await upsert_entity_async(space, target, conn=conn)
+            if not source_id or not target_id:
+                return {"ok": False, "error": "source and target are required"}
+            row = await conn.fetchrow(
+                """
+                INSERT INTO agent_memory_entity_edges (
+                    space, source_entity_id, target_entity_id, relation, description, metadata
+                )
+                VALUES ($1, $2, $3, $4, $5, $6::JSONB)
+                ON CONFLICT (space, source_entity_id, target_entity_id, relation) DO UPDATE SET
+                    description = COALESCE(NULLIF(EXCLUDED.description, ''), agent_memory_entity_edges.description),
+                    metadata = agent_memory_entity_edges.metadata || EXCLUDED.metadata,
+                    updated_at = NOW()
+                RETURNING id
+                """,
+                space,
+                source_id,
+                target_id,
+                relation or "related_to",
+                description or None,
+                metadata or {},
             )
-            VALUES ($1, $2, $3, $4, $5, $6::JSONB)
-            ON CONFLICT (space, source_entity_id, target_entity_id, relation) DO UPDATE SET
-                description = COALESCE(NULLIF(EXCLUDED.description, ''), agent_memory_entity_edges.description),
-                metadata = agent_memory_entity_edges.metadata || EXCLUDED.metadata,
-                updated_at = NOW()
-            RETURNING id
-            """,
-            space,
-            source_id,
-            target_id,
-            relation or "related_to",
-            description or None,
-            metadata or {},
-        )
-        return {"ok": True, "id": row["id"], "space": space, "source_entity_id": source_id, "target_entity_id": target_id}
+            for event_id in evidence_ids:
+                await conn.execute(
+                    """
+                    INSERT INTO agent_memory_entity_edge_evidence (edge_id, event_id, evidence_note)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (edge_id, event_id) DO UPDATE SET
+                        evidence_note = COALESCE(NULLIF(EXCLUDED.evidence_note, ''),
+                                                 agent_memory_entity_edge_evidence.evidence_note)
+                    """,
+                    row["id"],
+                    event_id,
+                    evidence_note or None,
+                )
+        result = {"ok": True, "id": row["id"], "space": space, "source_entity_id": source_id, "target_entity_id": target_id}
+        if evidence_ids:
+            result["evidence_added"] = evidence_ids
+            result.update(await edge_support_async(conn, row["id"]))
+        return result
     finally:
         await conn.close()
 
 
-async def graph_neighbors_async(entity: str, *, space: str = "", all_spaces: bool = False, limit: int = 30) -> list[dict[str, Any]]:
+def edge_support_sql(edge_alias: str = "edge") -> str:
+    """LATERAL subquery: evidence count, certified evidence count and newest evidence ids for one edge."""
+    return f"""
+        SELECT count(*)::INT AS evidence_events,
+               count(cert.event_id)::INT AS certified_evidence,
+               (array_agg(ev.event_id ORDER BY ev.added_at DESC, ev.event_id DESC))[1:10] AS evidence_event_ids
+        FROM agent_memory_entity_edge_evidence ev
+        LEFT JOIN agent_memory_certifications cert
+               ON cert.event_id = ev.event_id AND cert.revoked_at IS NULL
+        WHERE ev.edge_id = {edge_alias}.id
+    """
+
+
+async def edge_support_async(conn: asyncpg.Connection, edge_id: int) -> dict[str, Any]:
+    row = await conn.fetchrow(
+        f"SELECT support.* FROM (SELECT $1::BIGINT AS id) edge, LATERAL ({edge_support_sql()}) support",
+        edge_id,
+    )
+    evidence = int(row["evidence_events"] or 0)
+    certified = int(row["certified_evidence"] or 0)
+    return {
+        "evidence_events": evidence,
+        "certified_evidence": certified,
+        "evidence_event_ids": list(row["evidence_event_ids"] or []),
+        "confirmed": evidence >= edge_min_evidence() or certified > 0,
+    }
+
+
+async def graph_neighbors_async(
+    entity: str,
+    *,
+    space: str = "",
+    all_spaces: bool = False,
+    limit: int = 30,
+    confirmed_only: bool = False,
+    min_evidence: int | None = None,
+) -> list[dict[str, Any]]:
+    """Relations from an entity, confirmed ones first.
+
+    A relation is confirmed when at least [min_evidence] events back it
+    (AGENT_MEMORY_EDGE_MIN_EVIDENCE, default 2) or one of its evidence events
+    is certified. Unconfirmed relations are listed after the confirmed ones.
+    """
     filters = ["lower(src.name) = lower($1)"]
     params: list[Any] = [entity]
-    idx = 2
     if space and not all_spaces:
-        filters.append(f"edge.space = ${idx}")
         params.append(normalize_space(space))
-        idx += 1
-    where = "WHERE " + " AND ".join(filters)
-    params.append(limit)
+        filters.append(f"edge.space = ${len(params)}")
+    needed = edge_min_evidence() if min_evidence is None else max(1, int(min_evidence))
     conn = await connect()
     try:
+        evidence_schema = await tables_present(
+            conn, "agent_memory_entity_edge_evidence", "agent_memory_certifications",
+        )
+        params.append(needed)
+        needed_param = f"${len(params)}::INT"
+        if evidence_schema:
+            support_join = f"CROSS JOIN LATERAL ({edge_support_sql()}) support"
+            support_columns = "support.evidence_events, support.certified_evidence, support.evidence_event_ids"
+            confirmed_sql = f"(support.evidence_events >= {needed_param} OR support.certified_evidence > 0)"
+        else:
+            support_join = ""
+            support_columns = "0 AS evidence_events, 0 AS certified_evidence, ARRAY[]::BIGINT[] AS evidence_event_ids"
+            confirmed_sql = f"({needed_param} < 0)"
+        if confirmed_only:
+            filters.append(confirmed_sql)
+        params.append(limit)
         rows = await conn.fetch(
             f"""
             SELECT edge.id, edge.space, src.name AS source, edge.relation,
-                   dst.name AS target, edge.description, edge.metadata, edge.updated_at
+                   dst.name AS target, edge.description, edge.metadata, edge.updated_at,
+                   {support_columns}, {confirmed_sql} AS confirmed
             FROM agent_memory_entity_edges edge
             JOIN agent_memory_entities src ON src.id = edge.source_entity_id
             JOIN agent_memory_entities dst ON dst.id = edge.target_entity_id
+            {support_join}
+            WHERE {" AND ".join(filters)}
+            ORDER BY confirmed DESC, evidence_events DESC, edge.updated_at DESC
+            LIMIT ${len(params)}
+            """,
+            *params,
+        )
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+async def certify_event_async(
+    event_id: int,
+    *,
+    certified_by: str = "",
+    note: str = "",
+    revoke: bool = False,
+) -> dict[str, Any]:
+    """Mark an event as a fact a person confirmed, or revoke that mark.
+
+    Certified events rank above unconfirmed ones in search (see
+    certified_search_bonus). Revoking keeps the row with revoked_at, so the
+    history of who confirmed what stays queryable. A trigger on the table
+    invalidates cached searches in the event's space.
+    """
+    who = (certified_by or os.getenv("AGENT_MEMORY_CERTIFIER") or os.getenv("USERNAME") or os.getenv("USER")
+           or "operator").strip()
+    conn = await connect()
+    try:
+        if not await tables_present(conn, "agent_memory_certifications"):
+            return {"ok": False, "error": "certification needs a newer schema: run python agent_memory.py init"}
+        async with conn.transaction():
+            event = await conn.fetchrow(
+                "SELECT id, space, memory_kind, summary FROM agent_memory_events WHERE id = $1", int(event_id),
+            )
+            if not event:
+                return {"ok": False, "error": f"event {event_id} not found"}
+            if revoke:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE agent_memory_certifications
+                    SET revoked_at = NOW(), revoked_by = $2
+                    WHERE event_id = $1 AND revoked_at IS NULL
+                    RETURNING event_id, certified_by, certified_note, certified_at, revoked_at, revoked_by
+                    """,
+                    int(event_id), who,
+                )
+                if not row:
+                    return {"ok": False, "error": f"event {event_id} is not certified"}
+            else:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO agent_memory_certifications (event_id, certified_by, certified_note)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (event_id) DO UPDATE SET
+                        certified_by = EXCLUDED.certified_by,
+                        certified_note = EXCLUDED.certified_note,
+                        certified_at = NOW(),
+                        revoked_at = NULL,
+                        revoked_by = NULL
+                    RETURNING event_id, certified_by, certified_note, certified_at, revoked_at, revoked_by
+                    """,
+                    int(event_id), who, note or None,
+                )
+        return {
+            "ok": True,
+            "certified": not revoke,
+            "space": event["space"],
+            "memory_kind": event["memory_kind"],
+            "summary": event["summary"],
+            **dict(row),
+        }
+    finally:
+        await conn.close()
+
+
+async def list_certified_async(
+    *, space: str = "", all_spaces: bool = False, limit: int = 50, include_revoked: bool = False,
+) -> list[dict[str, Any]]:
+    """Certified events, newest certification first."""
+    filters: list[str] = []
+    params: list[Any] = []
+    if not include_revoked:
+        filters.append("cert.revoked_at IS NULL")
+    if space and not all_spaces:
+        params.append(normalize_space(space))
+        filters.append(f"e.space = ${len(params)}")
+    params.append(max(1, min(int(limit), 1000)))
+    where = ("WHERE " + " AND ".join(filters)) if filters else ""
+    conn = await connect()
+    try:
+        if not await tables_present(conn, "agent_memory_certifications"):
+            return []
+        rows = await conn.fetch(
+            f"""
+            SELECT cert.event_id AS id, e.created_at, e.space, e.agent, e.event_type, e.memory_kind, e.summary,
+                   cert.certified_by, cert.certified_note, cert.certified_at, cert.revoked_at, cert.revoked_by,
+                   cert.revoked_at IS NULL AS certified
+            FROM agent_memory_certifications cert
+            JOIN agent_memory_events e ON e.id = cert.event_id
             {where}
-            ORDER BY edge.updated_at DESC
-            LIMIT ${idx}
+            ORDER BY cert.certified_at DESC, cert.event_id DESC
+            LIMIT ${len(params)}
             """,
             *params,
         )
@@ -3758,6 +4146,8 @@ def print_result(data: Any, as_json: bool = False) -> None:
             created = item.get("created_at")
             score = item.get("score")
             score_text = f" score={score:.3f}" if isinstance(score, float) else ""
+            if item.get("certified"):
+                score_text += f" certified_by={item.get('certified_by')}"
             space_text = f" space={item.get('space')}" if item.get("space") else ""
             identity = (item.get("metadata") or {}).get("identity", {})
             identity_text = "".join(f" {key}={identity[key]}" for key in ("model_id", "harness", "thread_id", "agent_path", "model_status") if identity.get(key))
@@ -3781,6 +4171,8 @@ async def self_test_schema_async() -> dict[str, Any]:
         "agent_memory_search_state": "singleton revision mutation_revision updated_at",
         "agent_memory_search_cache": "cache_key revision mutation_revision max_event_id results result_count hit_count created_at refreshed_at last_accessed_at",
         "agent_memory_space_search_state": "space inserted_rows mutation_revision updated_at",
+        "agent_memory_certifications": "event_id certified_by certified_note certified_at revoked_at revoked_by",
+        "agent_memory_entity_edge_evidence": "edge_id event_id evidence_note added_at",
     }
     conn = await connect()
     try:
@@ -3842,7 +4234,7 @@ async def self_test_async() -> dict[str, Any]:
         tags=["self_test", "memory", "asyncpg"],
         metadata={"test": True, "driver": "asyncpg", "entities": [{"name": "Agent Memory Spaces", "kind": "concept"}]},
     )
-    await add_event_async(
+    beta = await add_event_async(
         agent="self_test",
         event_type="diagnostic",
         space=space_b,
@@ -3854,6 +4246,7 @@ async def self_test_async() -> dict[str, Any]:
         tags=["self_test", "beta"],
         metadata={"test": True, "entities": ["Memory Space Isolation"]},
     )
+    # Two separate events back the relation, so it reads as confirmed.
     relation = await relate_entities_async(
         source="Agent Memory Spaces",
         target="Memory Space Isolation",
@@ -3861,13 +4254,24 @@ async def self_test_async() -> dict[str, Any]:
         space=space_a,
         description="Spaces prevent unrelated ideas and workflows from merging in default retrieval.",
         metadata={"test": True},
+        evidence_event_ids=[event_id for event_id in (added.get("id"), beta.get("id")) if event_id],
+        evidence_note="self-test",
+    )
+    certification = await certify_event_async(
+        int(added.get("id") or 0), certified_by="self_test", note="self-test sentinel",
     )
     results = await search_events_async("asyncpg semantic audit trace memory self test", space=space_a, limit=5)
     beta_results = await search_events_async("beta isolated unrelated context marker", space=space_a, limit=5)
     graph = await graph_neighbors_async("Agent Memory Spaces", space=space_a, limit=5)
     found = any(sentinel in r.get("content", "") for r in results)
+    certified = any(sentinel in r.get("content", "") and r.get("certified") for r in results)
     isolated = not any("beta isolated" in r.get("content", "") for r in beta_results)
-    return {"ok": found and isolated and bool(graph), "added": added, "relation": relation, "isolated": isolated, "top_results": results, "graph": graph}
+    confirmed = any(edge.get("confirmed") for edge in graph)
+    return {
+        "ok": found and certified and isolated and bool(graph) and confirmed and bool(certification.get("ok")),
+        "added": added, "relation": relation, "certification": certification, "isolated": isolated,
+        "certified_found": certified, "relation_confirmed": confirmed, "top_results": results, "graph": graph,
+    }
 
 
 def self_test() -> dict[str, Any]:
@@ -4023,12 +4427,32 @@ def build_parser() -> argparse.ArgumentParser:
     relate.add_argument("--relation", default="related_to")
     relate.add_argument("--description", default="")
     relate.add_argument("--metadata", default="")
+    relate.add_argument("--evidence-event-id", type=int, action="append", default=[],
+                        help="Event that backs this relation; repeat for several. Rerun relate to add more.")
+    relate.add_argument("--evidence-note", default="")
 
-    graph = sub.add_parser("graph", help="Show graph neighbors for an entity")
+    graph = sub.add_parser("graph", help="Show graph neighbors for an entity, confirmed relations first")
     graph.add_argument("entity")
     graph.add_argument("--space", default=os.getenv("AGENT_MEMORY_SPACE", ""))
     graph.add_argument("--all-spaces", action="store_true")
     graph.add_argument("--limit", type=int, default=30)
+    graph.add_argument("--confirmed-only", action="store_true",
+                       help="Only relations backed by enough evidence events or by a certified one")
+    graph.add_argument("--min-evidence", type=int, default=None,
+                       help="Evidence events that confirm a relation; defaults to AGENT_MEMORY_EDGE_MIN_EVIDENCE (2)")
+
+    certify = sub.add_parser("certify", help="Mark an event as a confirmed fact; certified facts rank higher in search")
+    certify.add_argument("--event-id", type=int, required=True)
+    certify.add_argument("--by", default=os.getenv("AGENT_MEMORY_CERTIFIER", ""),
+                         help="Who confirmed it; defaults to AGENT_MEMORY_CERTIFIER or the OS user")
+    certify.add_argument("--note", default="")
+    certify.add_argument("--revoke", action="store_true", help="Withdraw the certification (the row is kept)")
+
+    certified = sub.add_parser("certified", help="List certified events, newest first")
+    certified.add_argument("--space", default=os.getenv("AGENT_MEMORY_SPACE", ""))
+    certified.add_argument("--all-spaces", action="store_true")
+    certified.add_argument("--limit", type=int, default=50)
+    certified.add_argument("--include-revoked", action="store_true")
 
     return parser
 
@@ -4202,20 +4626,35 @@ async def run_cli(args: argparse.Namespace) -> int:
             args.json,
         )
     elif args.command == "relate":
+        result = await relate_entities_async(
+            source=args.source,
+            target=args.target,
+            relation=args.relation,
+            space=args.space,
+            description=args.description,
+            metadata=parse_json_arg(args.metadata, {}),
+            evidence_event_ids=args.evidence_event_id,
+            evidence_note=args.evidence_note,
+        )
+        print_result(result, args.json)
+        return 0 if result.get("ok") else 2
+    elif args.command == "graph":
         print_result(
-            await relate_entities_async(
-                source=args.source,
-                target=args.target,
-                relation=args.relation,
-                space=args.space,
-                description=args.description,
-                metadata=parse_json_arg(args.metadata, {}),
+            await graph_neighbors_async(
+                args.entity, space=args.space, all_spaces=args.all_spaces, limit=args.limit,
+                confirmed_only=args.confirmed_only, min_evidence=args.min_evidence,
             ),
             args.json,
         )
-    elif args.command == "graph":
+    elif args.command == "certify":
+        result = await certify_event_async(args.event_id, certified_by=args.by, note=args.note, revoke=args.revoke)
+        print_result(result, args.json)
+        return 0 if result.get("ok") else 2
+    elif args.command == "certified":
         print_result(
-            await graph_neighbors_async(args.entity, space=args.space, all_spaces=args.all_spaces, limit=args.limit),
+            await list_certified_async(
+                space=args.space, all_spaces=args.all_spaces, limit=args.limit, include_revoked=args.include_revoked,
+            ),
             args.json,
         )
     return 0

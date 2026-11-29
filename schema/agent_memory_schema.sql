@@ -1,11 +1,11 @@
 -- Reference copy of the schema that `python agent_memory.py init` creates.
 -- Do not apply this by hand; run init, which also migrates older databases.
 -- Regenerate: pg_dump --schema-only --no-owner --no-privileges against a fresh init.
-
 --
 -- PostgreSQL database dump
 --
 
+\restrict r0p6a1dQARdNNrIIW3hW5HsuDdTynRYnw1tfZjl8aFbf7ziJTFS4YLJogz185N0
 
 -- Dumped from database version 16.13 (Debian 16.13-1.pgdg12+1)
 -- Dumped by pg_dump version 16.13 (Debian 16.13-1.pgdg12+1)
@@ -82,6 +82,78 @@ CREATE FUNCTION public.agent_memory_bump_search_revision() RETURNS trigger
 
 
 --
+-- Name: agent_memory_certification_mutation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.agent_memory_certification_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+            DECLARE
+                target_space TEXT;
+            BEGIN
+                SELECT space INTO target_space
+                FROM agent_memory_events
+                WHERE id = CASE WHEN TG_OP = 'DELETE' THEN OLD.event_id ELSE NEW.event_id END;
+                IF target_space IS NOT NULL THEN
+                    INSERT INTO agent_memory_space_search_state AS state (space, mutation_revision, updated_at)
+                    VALUES (target_space, 1, NOW())
+                    ON CONFLICT (space) DO UPDATE SET
+                        mutation_revision = state.mutation_revision + 1,
+                        updated_at = NOW();
+                END IF;
+                RETURN NULL;
+            END;
+            $$;
+
+
+--
+-- Name: agent_memory_space_count_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.agent_memory_space_count_insert() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+            BEGIN
+                INSERT INTO agent_memory_space_search_state AS state (space, event_count, updated_at)
+                VALUES (NEW.space, 1, NOW())
+                ON CONFLICT (space) DO UPDATE SET event_count = state.event_count + 1;
+                RETURN NULL;
+            END;
+            $$;
+
+
+--
+-- Name: agent_memory_space_count_mutation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.agent_memory_space_count_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    UPDATE agent_memory_space_search_state SET event_count = event_count - 1
+                    WHERE space = OLD.space;
+                ELSIF OLD.space IS DISTINCT FROM NEW.space THEN
+                    -- Lower space name first, the order agent_memory_space_search_mutation()
+                    -- locks in, so two opposite moves cannot deadlock.
+                    IF OLD.space < NEW.space THEN
+                        UPDATE agent_memory_space_search_state SET event_count = event_count - 1
+                        WHERE space = OLD.space;
+                    END IF;
+                    INSERT INTO agent_memory_space_search_state AS state (space, event_count, updated_at)
+                    VALUES (NEW.space, 1, NOW())
+                    ON CONFLICT (space) DO UPDATE SET event_count = state.event_count + 1;
+                    IF OLD.space > NEW.space THEN
+                        UPDATE agent_memory_space_search_state SET event_count = event_count - 1
+                        WHERE space = OLD.space;
+                    END IF;
+                END IF;
+                RETURN NULL;
+            END;
+            $$;
+
+
+--
 -- Name: agent_memory_space_search_insert(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -140,6 +212,20 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
+-- Name: agent_memory_certifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_memory_certifications (
+    event_id bigint NOT NULL,
+    certified_by text NOT NULL,
+    certified_note text,
+    certified_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    revoked_by text
+);
+
+
+--
 -- Name: agent_memory_entities; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -172,6 +258,18 @@ CREATE SEQUENCE public.agent_memory_entities_id_seq
 --
 
 ALTER SEQUENCE public.agent_memory_entities_id_seq OWNED BY public.agent_memory_entities.id;
+
+
+--
+-- Name: agent_memory_entity_edge_evidence; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agent_memory_entity_edge_evidence (
+    edge_id bigint NOT NULL,
+    event_id bigint NOT NULL,
+    evidence_note text,
+    added_at timestamp with time zone DEFAULT now() NOT NULL
+);
 
 
 --
@@ -385,7 +483,8 @@ CREATE TABLE public.agent_memory_space_search_state (
     space text NOT NULL,
     inserted_rows bigint DEFAULT 0 NOT NULL,
     mutation_revision bigint DEFAULT 0 NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    event_count bigint
 );
 
 
@@ -439,11 +538,27 @@ ALTER TABLE ONLY public.agent_memory_payload_archives ALTER COLUMN id SET DEFAUL
 
 
 --
+-- Name: agent_memory_certifications agent_memory_certifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memory_certifications
+    ADD CONSTRAINT agent_memory_certifications_pkey PRIMARY KEY (event_id);
+
+
+--
 -- Name: agent_memory_entities agent_memory_entities_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.agent_memory_entities
     ADD CONSTRAINT agent_memory_entities_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agent_memory_entity_edge_evidence agent_memory_entity_edge_evidence_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memory_entity_edge_evidence
+    ADD CONSTRAINT agent_memory_entity_edge_evidence_pkey PRIMARY KEY (edge_id, event_id);
 
 
 --
@@ -556,6 +671,13 @@ CREATE UNIQUE INDEX agent_memory_entities_space_name_kind_uidx ON public.agent_m
 
 
 --
+-- Name: agent_memory_entity_edge_evidence_event_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_entity_edge_evidence_event_idx ON public.agent_memory_entity_edge_evidence USING btree (event_id);
+
+
+--
 -- Name: agent_memory_entity_edges_source_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -587,7 +709,7 @@ CREATE INDEX agent_memory_events_agent_type_idx ON public.agent_memory_events US
 -- Name: agent_memory_events_content_trgm_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX agent_memory_events_content_trgm_idx ON public.agent_memory_events USING gin (content public.gin_trgm_ops);
+CREATE INDEX agent_memory_events_content_trgm_idx ON public.agent_memory_events USING gin (content public.gin_trgm_ops) WITH (fastupdate=off);
 
 
 --
@@ -612,10 +734,45 @@ CREATE INDEX agent_memory_events_identity_gin_idx ON public.agent_memory_events 
 
 
 --
+-- Name: agent_memory_events_identity_harness_newest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_identity_harness_newest_idx ON public.agent_memory_events USING btree ((((metadata -> 'identity'::text) ->> 'harness'::text)), created_at DESC NULLS LAST) WHERE (((metadata -> 'identity'::text) ->> 'harness'::text) IS NOT NULL);
+
+
+--
+-- Name: agent_memory_events_identity_model_id_newest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_identity_model_id_newest_idx ON public.agent_memory_events USING btree ((((metadata -> 'identity'::text) ->> 'model_id'::text)), created_at DESC NULLS LAST) WHERE (((metadata -> 'identity'::text) ->> 'model_id'::text) IS NOT NULL);
+
+
+--
+-- Name: agent_memory_events_identity_model_provider_newest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_identity_model_provider_newest_idx ON public.agent_memory_events USING btree ((((metadata -> 'identity'::text) ->> 'model_provider'::text)), created_at DESC NULLS LAST) WHERE (((metadata -> 'identity'::text) ->> 'model_provider'::text) IS NOT NULL);
+
+
+--
+-- Name: agent_memory_events_identity_thread_id_newest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_identity_thread_id_newest_idx ON public.agent_memory_events USING btree ((((metadata -> 'identity'::text) ->> 'thread_id'::text)), created_at DESC NULLS LAST) WHERE (((metadata -> 'identity'::text) ->> 'thread_id'::text) IS NOT NULL);
+
+
+--
 -- Name: agent_memory_events_search_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX agent_memory_events_search_idx ON public.agent_memory_events USING gin (search_vector);
+
+
+--
+-- Name: agent_memory_events_session_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_session_created_idx ON public.agent_memory_events USING btree (session_id, created_at DESC) WHERE (session_id IS NOT NULL);
 
 
 --
@@ -675,6 +832,34 @@ CREATE INDEX agent_memory_search_cache_accessed_idx ON public.agent_memory_searc
 
 
 --
+-- Name: agent_memory_events_identity_harness_model_stats; Type: STATISTICS; Schema: public; Owner: -
+--
+
+CREATE STATISTICS public.agent_memory_events_identity_harness_model_stats (dependencies) ON ((metadata -> 'identity'::text) ->> 'harness'::text), ((metadata -> 'identity'::text) ->> 'model_id'::text) FROM public.agent_memory_events;
+
+
+--
+-- Name: agent_memory_certifications agent_memory_certifications_mutation_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_memory_certifications_mutation_trg AFTER INSERT OR DELETE OR UPDATE ON public.agent_memory_certifications FOR EACH ROW EXECUTE FUNCTION public.agent_memory_certification_mutation();
+
+
+--
+-- Name: agent_memory_events agent_memory_events_count_insert_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_memory_events_count_insert_trg AFTER INSERT ON public.agent_memory_events FOR EACH ROW EXECUTE FUNCTION public.agent_memory_space_count_insert();
+
+
+--
+-- Name: agent_memory_events agent_memory_events_count_mutation_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER agent_memory_events_count_mutation_trg AFTER DELETE OR UPDATE OF space ON public.agent_memory_events FOR EACH ROW EXECUTE FUNCTION public.agent_memory_space_count_mutation();
+
+
+--
 -- Name: agent_memory_events agent_memory_events_scope_insert_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -700,6 +885,30 @@ CREATE TRIGGER agent_memory_events_search_mutation_trg AFTER DELETE OR UPDATE ON
 --
 
 CREATE TRIGGER agent_memory_events_search_revision_trg AFTER INSERT OR DELETE OR UPDATE ON public.agent_memory_events FOR EACH STATEMENT EXECUTE FUNCTION public.agent_memory_bump_search_revision();
+
+
+--
+-- Name: agent_memory_certifications agent_memory_certifications_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memory_certifications
+    ADD CONSTRAINT agent_memory_certifications_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.agent_memory_events(id) ON DELETE CASCADE;
+
+
+--
+-- Name: agent_memory_entity_edge_evidence agent_memory_entity_edge_evidence_edge_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memory_entity_edge_evidence
+    ADD CONSTRAINT agent_memory_entity_edge_evidence_edge_id_fkey FOREIGN KEY (edge_id) REFERENCES public.agent_memory_entity_edges(id) ON DELETE CASCADE;
+
+
+--
+-- Name: agent_memory_entity_edge_evidence agent_memory_entity_edge_evidence_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agent_memory_entity_edge_evidence
+    ADD CONSTRAINT agent_memory_entity_edge_evidence_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.agent_memory_events(id) ON DELETE CASCADE;
 
 
 --
@@ -770,4 +979,5 @@ ALTER TABLE ONLY public.agent_memory_spaces
 -- PostgreSQL database dump complete
 --
 
+\unrestrict r0p6a1dQARdNNrIIW3hW5HsuDdTynRYnw1tfZjl8aFbf7ziJTFS4YLJogz185N0
 

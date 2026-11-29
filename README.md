@@ -154,6 +154,28 @@ a long reader and block subsequent memory writes.
 notes. `backfill-identities`, `ingest-codex-transcript` and `ingest-error-log`
 are recovery tools; [docs/architecture.md](docs/architecture.md) covers them.
 
+A person can mark an event as a confirmed fact, and a relation can name the
+events that back it:
+
+```bash
+python agent_memory.py --json certify --event-id 123456 --by alice --note "checked against the runbook"
+python agent_memory.py --json certify --event-id 123456 --revoke --by alice   # keeps the row, sets revoked_at
+python agent_memory.py --json certified --space workspace/my-api
+python agent_memory.py --json relate --space workspace/my-api --source "Spool Hook" --relation mitigates \
+    --target "Slow Hook Writes" --evidence-event-id 123456 --evidence-event-id 123789
+python agent_memory.py --json graph "Spool Hook" --space workspace/my-api --confirmed-only
+```
+
+In `search`, a certified event's score gets `AGENT_MEMORY_CERTIFIED_BONUS`
+(default 0.20) added, so it ranks above unconfirmed events of similar
+relevance. The 0.18 floor applies to the score without the bonus, so
+certification never brings an unrelated event into the results. Results carry
+`certified`, `certified_by`, `certified_at` and `base_score`. A relation is
+confirmed when `AGENT_MEMORY_EDGE_MIN_EVIDENCE` (default 2) separate events
+back it, or when one of its evidence events is certified; `graph` lists
+confirmed relations first with their evidence counts. Running `relate` again
+for the same source, relation and target adds evidence to the same relation.
+
 ## How it fits together
 
 ```text
@@ -261,7 +283,9 @@ bash skills/agent-memory-backup/scripts/tests/test_backup_pg_db.sh
 
 ```bash
 python -m unittest test_agent_identity -v   # identity attribution, no database needed
+python -m unittest test_search_bounds test_certified_facts   # search SQL shapes, certified facts, relation evidence
 python test_identity_postgres.py            # live: 40 concurrent hook processes, redaction, archives, search
+AGENT_MEMORY_LIVE_TESTS=1 python -m unittest test_search_live test_certified_live   # live, throwaway database only
 ```
 
 The live test writes to space `agent-memory/identity-test` under agent
