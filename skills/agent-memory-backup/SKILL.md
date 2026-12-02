@@ -56,6 +56,9 @@ DB, and `status` reported a stale dump on the share with "alert: none". With the
 | `MOUNTPOINT` | `/mnt/nas` | The share's mount point (an automount is fine) |
 | `DEST_ROOT` | `$MOUNTPOINT/backups/agent-memory-postgres` | Where the one verified backup is published |
 | `DEST_LOCAL` | `0` | `1`: `DEST_ROOT` is a local drive on `LOCAL_STAGING`'s filesystem; the stage is moved into place (see "Local destination (3.4.0)") |
+| `SPLIT_TABLE` / `SPLIT_FINGERPRINT_COLUMNS` / `SPLIT_COMPRESS` | empty / empty / `1` | A table backed up as its own part, dumped only when its fingerprint changes (see "Split part (3.5.0)") |
+| `SPLIT_PAYLOAD_SHA_COLUMNS` | empty | Restore test: the part's value column and its hex SHA-256 column, checked row by row |
+| `SERVING_LOG_DB` / `SERVING_LOG_SERVICE` / `SERVING_ANEW_MAX` | empty / `strata` / `16000` | Restore test: the request log the serving watch reads (see "Weekly full restore test") |
 | `LOCAL_STAGING` | `$HOME/agent-memory-backup/staging` | Local stage for the dump; not the disk that holds the live Postgres |
 | `POOL_STATE_FILE` | `$MOUNTPOINT/.nas-tuning/pool_state` | `OK\|BUSY <utc> ...` line written by a probe on the NAS side |
 | `CACHE_WRAP` | empty | Command `install-cron` puts in front of the runner when its first word is executable |
@@ -170,6 +173,31 @@ same filesystem as `LOCAL_STAGING`.
   as they are until an operator deletes them. A paused-copy marker that names the share is discarded as stale.
 - `status` prints `publish: local move` and reads no pool state; `latest.json` and the runner's receipt name the
   destination (`destination_root`) and the mode (`publish`).
+
+## Split part (3.5.0)
+
+`SPLIT_TABLE` (with `DEST_LOCAL=1`) names one large table whose rows are written once and seldom change, in the setup
+this was written for the Family AI capture's media chunks (`public.family_ai_capture_v3_carrier_chunks`), about half
+of the dump. The backup becomes a pair: the main dump without that table's data (`--exclude-table-data`), and a part
+with only its data (`pg_dump --data-only --table`, compression `SPLIT_COMPRESS`, default 1).
+
+- One snapshot: a psql session exports a REPEATABLE READ snapshot and holds it while both pg_dumps import it
+  (`--snapshot`); the manifest counts and the table's fingerprint are read inside it too, so the counts are exact.
+- The fingerprint is the row count and an md5 over `SPLIT_FINGERPRINT_COLUMNS` in key order (for the chunks:
+  `carrier_key ordinal chunk_sha256`); it never reads the large values (about 20 ms for 12k chunks).
+- The part is dumped only when the fingerprint differs from the published part's, or that part no longer verifies.
+  Otherwise the published part is verified again (size, SHA-256, `pg_restore --list`) and the new main dump is paired
+  with it: the main manifest names it (`split_part_id`, `split_fingerprint`).
+- Parts live in `$DEST_ROOT/parts/<id>.{dump,manifest.json,restore.list}`, outside `dumps/` and the published-id
+  listing. A new part is staged, verified, moved and verified beside the main dump, and published before the pointer
+  swap.
+- One verified copy of each: after the pointer names the new main dump, every other main dump and every part except
+  the one it names is deleted, and only after the kept part is checked present at its verified size.
+- Capacity: a run with a new part also needs the part's expected size (the published part's, else the table's size)
+  + 15 % on the stage.
+- `verify`, `status`, `list`, `dry-run` and `restore-help` show the part; restore the main dump, then the part with
+  `pg_restore --data-only`. `restore_test_agent_memory.sh` 1.2.0 does that every week.
+- Turning it off (`SPLIT_TABLE=` empty) makes the next run a single full dump and then deletes the parts.
 
 ## Transfer to the share
 
@@ -333,15 +361,29 @@ capture tables (`public.family_ai_capture_v3_native_links`, `public.family_ai_ca
   `/mnt/agent-memory-restore-test`, deleted at the end even on failure. An image is needed when the staging drive is
   exFAT, which cannot hold a Postgres data directory. The loop mount needs passwordless `sudo -n`.
 - Space: it refuses to start unless the staging drive keeps the nightly's need (dump + 15 % + 60 GiB) free after the
-  image exists, so a leaked image cannot fail the nightly's preflight.
-- Time: run it weekly at a quiet hour under `timeout 6h`; it holds `backup-v2.lock` for its whole run, so it never
-  overlaps the nightly.
-- Serving: with `SERVING_UNIT` set to a systemd unit that logs `done: N tokens in N s (R tok/s)`, it stops (status
-  `aborted`, exit 2) when, over the last 20 minutes, at least 4 answers of 100+ tokens have a median under
-  `WATCH_FRACTION` (70 %) of the unit's 24-hour median. Short answers and bursts of overlapping requests are slow
-  with no test running, so they are not counted.
-- Results: `state/restore-test-latest.json` (also copied to `$DEST_ROOT/restore-tests/`). `plan` prints the space
-  math and changes nothing.
+  image exists, so a leaked image cannot fail the nightly's preflight. Since 1.2.0 a split backup's part counts in
+  that need only when the live table's fingerprint already differs from the part's (the next nightly then dumps a
+  new part); `plan` says which.
+- Two-part backups (1.2.0, see "Split part (3.5.0)"): the part named by the manifest is hashed against its own
+  manifest, restored with `pg_restore --data-only` after the main dump, and the restored table must match the part's
+  manifest (rows and fingerprint) and, with `SPLIT_PAYLOAD_SHA_COLUMNS` ("payload chunk_sha256"), every value must
+  match its stored SHA-256.
+- Time: run it weekly under `timeout 6h`; it holds `backup-v2.lock` for its whole run, so it never overlaps the
+  nightly (which takes the lock with `flock -n` and skips when it is held, so the test must end before the nightly's
+  start). `RESTORE_TIMEOUT_SECONDS` (5 h) counts only the time pg_restore runs; the restore phase ends
+  `TEST_LIMIT_RESERVE_SECONDS` (30 min) before `TEST_LIMIT_SECONDS` (6 h) with status `aborted` (exit 2).
+- Serving (1.2.0): while the served model is slow the restore container is paused (`docker pause` freezes pg_restore
+  and the Postgres process it drives), and it is resumed when the check clears; the check runs every
+  `WATCH_INTERVAL_SECONDS` (60). It is slow when, over the last 20 minutes, at least 4 counted answers have a median
+  under `WATCH_FRACTION` (70 %) of the reference median. With `SERVING_LOG_DB` (a database in the live container with
+  the inference gate's `request_log`) an answer counts when it has 100+ tokens, ran alone (no other request of
+  `SERVING_LOG_SERVICE` writing at the same time) and read under `SERVING_ANEW_MAX` (16000) prompt tokens anew; the
+  reference is the median of such answers in the `SERVING_BASELINE_SECONDS` (2 h) before the test (else 24 h, else
+  85). Over 11-24..12-02 (2026) answers that ran alone were under 35 tok/s 1.1 % of the time and those that shared
+  the engine 14-51 %, at every context length. Without `SERVING_LOG_DB`, `SERVING_UNIT`'s journal (`done: N tokens in
+  N s (R tok/s)`, every answer of 100+ tokens) is read. Until 1.1.0 the watch stopped the test instead.
+- Results: `state/restore-test-latest.json` (also copied to `$DEST_ROOT/restore-tests/`), with the pauses
+  (`pg_restore_pauses`, `pg_restore_paused_seconds`) and the part. `plan` prints the space math and changes nothing.
 
 ## Other databases in the same container
 

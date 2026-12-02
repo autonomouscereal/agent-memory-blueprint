@@ -51,9 +51,20 @@
 # published. A run that stops before publication moves the dump back into its stage, which stays pending for the
 # next run (that run re-hashes it before it uses it). In the setup this was written for, the share's SMR disks sat on
 # the same controller as the NAS host's boot drive, and the nightly's 37 GB write stalled the whole host.
+#
+# 3.5.0 (2026-12-02): SPLIT_TABLE names one large table whose rows are written once and rarely change (in the setup
+# this was written for, the Family AI capture's media chunks, about half the dump). With it set (and DEST_LOCAL=1),
+# the backup is a pair: the main dump without that table's data, and a part holding only that table's data. Both are
+# read from one exported snapshot. The part is dumped only when the table's fingerprint (row count and an md5 over
+# SPLIT_FINGERPRINT_COLUMNS in key order, which never reads the large values) differs from the published part's, and
+# otherwise the new main dump is paired with the published part after that part verifies again. One verified copy of
+# each is kept: a part is deleted only after a new main that names another part is verified and published. The
+# manifest counts are read in the same snapshot as the dumps. Restoring: the main dump, then the part with
+# pg_restore --data-only (restore-help, restore_test_agent_memory.sh 1.2.0). SPLIT_TABLE empty (the default) is the
+# single dump of 3.4.0.
 set -Eeuo pipefail
 
-SCRIPT_VERSION="3.4.0"
+SCRIPT_VERSION="3.5.0"
 
 # load_env_file <file>: set each KEY=VALUE of <file> that is not already set, so a variable from the environment (a
 # cron line, a test, an operator's override) wins over the file. Blank lines and # comments are skipped, an
@@ -140,6 +151,13 @@ ALERT_SYSLOG="${ALERT_SYSLOG:-1}"
 ALERT_COMMAND="${ALERT_COMMAND:-}"
 DRY_RUN="${DRY_RUN:-0}"
 DRY_RUN_HASH="${DRY_RUN_HASH:-1}"
+# 3.5.0: the table backed up as its own part (schema.table; empty = one dump), the columns its fingerprint hashes in
+# key order (they must identify a row and its content, for example a key and a content hash), and the part's
+# pg_dump compression (its values are usually compressed media; level 1 still undoes the hex encoding of bytea).
+SPLIT_TABLE="${SPLIT_TABLE:-}"
+SPLIT_FINGERPRINT_COLUMNS="${SPLIT_FINGERPRINT_COLUMNS:-}"
+SPLIT_COMPRESS="${SPLIT_COMPRESS:-1}"
+PARTS_DIR="$DEST_ROOT/parts"
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 PENDING_STAGE_FILE="$STATE_DIR/pending-stage.txt"
@@ -170,8 +188,19 @@ CLEANUP_FAILURES=0
 VERIFY_TMP=""
 MANIFEST_FIELDS=()
 PENDING_FIELDS=()
+# 3.5.0: a part manifest's fields (read_part_manifest), and the published part (published_part).
+PART_FIELDS=()
+PUB_PART_ID=""
+PUB_PART_FP=""
+LATEST_SPLIT_JSON=""
 # 3.4.0 (DEST_LOCAL=1): where this run moved the stage's dump, so on_exit can move it back before publication.
 MOVED_DUMP=""
+# 3.5.0: the same for a new part, the snapshot session, and the part this run publishes or pairs with.
+MOVED_PART=""
+SNAP_OPEN=0
+SNAPSHOT=""
+NEW_PART=0
+PART_ID=""
 STEP_PID=""
 STEP_TIMED_OUT=0
 PAUSE_REASON=""
@@ -224,6 +253,10 @@ script (AGENT_MEMORY_BACKUP_ENV names another file). The environment wins over t
   MIN_DEST_FREE_KB       Destination free space to keep beyond the new dump. Default: 1048576
   LOCAL_MIN_FREE_KB      Local staging free space to keep beyond the new dump. Default: 62914560 (60 GiB)
   SIZE_HEADROOM_PERCENT  Growth allowance on the expected dump size. Default: 15
+  SPLIT_TABLE            schema.table backed up as its own part, dumped only when its fingerprint changes (needs
+                         DEST_LOCAL=1). Default: empty (one dump)
+  SPLIT_FINGERPRINT_COLUMNS Columns of SPLIT_TABLE the fingerprint hashes in this order, e.g. a key and a content hash
+  SPLIT_COMPRESS         pg_dump compression level of the part. Default: 1
   CAPACITY_PROBE_ATTEMPTS Number of capacity samples before failing. Default: 3
   MOUNT_RETRY_ATTEMPTS   Mount availability attempts. Default: 0 (unlimited)
   MOUNT_RETRY_DELAY_SECONDS Delay between mount attempts. Default: 60
@@ -349,6 +382,18 @@ return_dump_to_stage() {
     fi
     return 0
   done
+}
+
+# 3.5.0: the same for a new part this run moved out of its stage.
+return_part_to_stage() {
+  [[ "$DEST_LOCAL" == "1" && "$NEW_PART" == "1" && -n "$MOVED_PART" && -f "$MOVED_PART" && -n "$BACKUP_ID" ]] || return 0
+  [[ -n "$TMP_DIR" && "$TMP_DIR" == "$LOCAL_STAGING"/agent_memory_* && -d "$TMP_DIR" ]] || return 0
+  [[ ! -e "$TMP_DIR/${BACKUP_ID}.part.dump" ]] || return 0
+  if mv -T -- "$MOVED_PART" "$TMP_DIR/${BACKUP_ID}.part.dump"; then
+    log "moved the unpublished part back into its stage: $TMP_DIR"
+  else
+    log "WARN: could not move the unpublished part back into its stage: $MOVED_PART"
+  fi
 }
 
 # Expected size in KiB with growth headroom: the dump being resumed, else the
@@ -875,6 +920,194 @@ verify_backup_copy() {
   return 0
 }
 
+# ---- 3.5.0: SPLIT_TABLE as its own part (see the header) ----------------------------------------------------------
+
+split_on() { [[ -n "$SPLIT_TABLE" ]]; }
+
+validate_split_config() {
+  split_on || return 0
+  [[ "$SPLIT_TABLE" =~ ^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$ ]] || die "SPLIT_TABLE must be schema.table in lower case: $SPLIT_TABLE"
+  [[ -n "$SPLIT_FINGERPRINT_COLUMNS" ]] || die "SPLIT_TABLE needs SPLIT_FINGERPRINT_COLUMNS"
+  local c
+  for c in $SPLIT_FINGERPRINT_COLUMNS; do
+    [[ "$c" =~ ^[a-z_][a-z0-9_]*$ ]] || die "SPLIT_FINGERPRINT_COLUMNS holds an invalid column name: $c"
+  done
+  [[ "$SPLIT_COMPRESS" =~ ^[0-9]$ ]] || die "SPLIT_COMPRESS must be a digit 0-9"
+  [[ "$DEST_LOCAL" == "1" ]] || die "SPLIT_TABLE needs DEST_LOCAL=1 (3.5.0 publishes a part only on a local destination)"
+}
+
+# The fingerprint: "<rows>|<md5>" over SPLIT_FINGERPRINT_COLUMNS in key order. It reads only those columns, so the
+# large values stay unread (about 20 ms for 12k media chunks). restore_test_agent_memory.sh builds the same query;
+# keep the two identical.
+split_fingerprint_sql() {
+  local cols="" order="" c
+  for c in $SPLIT_FINGERPRINT_COLUMNS; do
+    cols+="${cols:+, }\"$c\"::text"; order+="${order:+, }\"$c\""
+  done
+  printf "select count(*) || '|' || md5(coalesce(string_agg(concat_ws(':', %s), ',' order by %s), '')) from %s;" \
+    "$cols" "$order" "$(printf '%s' "$SPLIT_TABLE" | awk -F. '{ printf "\"%s\".\"%s\"", $1, $2 }')"
+}
+
+# The snapshot session: one psql coprocess holds a REPEATABLE READ transaction open while both pg_dumps import its
+# snapshot (the same helpers as backup_pg_db.sh).
+snap_send() {
+  # a dead psql gives an error here instead of a SIGPIPE that kills the script
+  ( trap '' PIPE; printf '%s\n' "$@" >&"$SNAP_IN" ) 2>/dev/null
+}
+
+snap_open() {
+  coproc SNAP { docker exec -i "$CONTAINER_NAME" sh -c \
+    'psql -v ON_ERROR_STOP=1 -X -q -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" -tA' 2>&1; }
+  exec {SNAP_IN}>&"${SNAP[1]}" {SNAP_OUT}<&"${SNAP[0]}"
+  SNAP_OPEN=1
+  snap_send "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;" "SELECT 'SNAP|' || pg_export_snapshot();" \
+    || die "snapshot psql did not start"
+  local line=""
+  read -r -t 60 line <&"$SNAP_OUT" || true
+  line="${line%$'\r'}"
+  [[ "$line" =~ ^SNAP\|([0-9A-Fa-f-]+)$ ]] || die "snapshot export failed: ${line:-no output from psql}"
+  SNAPSHOT="${BASH_REMATCH[1]}"
+}
+
+# snap_line <sql>: the one result line of <sql>, run inside the open snapshot
+snap_line() {
+  local line=""
+  snap_send "$1" || die "the snapshot psql exited"
+  read -r -t 1800 line <&"$SNAP_OUT" || die "snapshot query: psql exited or timed out: $1"
+  printf '%s\n' "${line%$'\r'}"
+}
+
+snap_close() {
+  [[ "$SNAP_OPEN" == "1" ]] || return 0
+  SNAP_OPEN=0
+  snap_send "COMMIT;" '\q' || true
+  exec {SNAP_IN}>&- {SNAP_OUT}<&-
+  local pid="${SNAP_PID:-}"
+  [[ -z "$pid" ]] || timeout 60 tail --pid="$pid" -f /dev/null 2>/dev/null || kill "$pid" 2>/dev/null || true
+}
+
+# dump_in_snapshot <out> <pg_dump options...>: the container's pg_dump inside the exported snapshot
+dump_in_snapshot() {
+  local out="$1"; shift
+  docker exec -e SNAP="$SNAPSHOT" "$CONTAINER_NAME" sh -c \
+    'pg_dump -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" --snapshot="$SNAP" "$@"' pg_dump "$@" > "$out"
+}
+
+# manifest_split <main manifest>: the part it pairs with, one value a line (part id, fingerprint, table), or nothing
+manifest_split() {
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import json,sys
+m=json.load(open(sys.argv[1]))
+if m.get('split_part_id'):
+    print(m['split_part_id']); print(m.get('split_fingerprint','')); print(m.get('split_table',''))
+PY
+}
+
+# read_part_manifest <manifest> <part_id>: PART_FIELDS = size_bytes sha256 rows fingerprint table
+read_part_manifest() {
+  PART_FIELDS=()
+  [[ -s "$1" ]] || return 1
+  mapfile -t PART_FIELDS < <(python3 - "$1" "$2" <<'PY' 2>/dev/null
+import json,re,sys
+m=json.load(open(sys.argv[1]))
+assert m['part_id']==sys.argv[2] and m['database']=='agent_memory' and m['format']=='pg_dump custom data-only'
+assert re.fullmatch('[0-9a-f]{64}',m['sha256']) and isinstance(m['size_bytes'],int) and m['size_bytes']>0
+assert isinstance(m['rows'],int) and m['rows']>=0 and re.fullmatch(r'[0-9]+\|[0-9a-f]{32}',m['fingerprint'])
+for key in ('size_bytes','sha256','rows','fingerprint','table'):print(m[key])
+PY
+)
+  [[ "${#PART_FIELDS[@]}" == "5" ]]
+}
+
+# Verify one copy of a part: size and SHA-256 against its manifest, a pg_restore --list with the table's TABLE DATA,
+# equal to the list taken at dump time.
+#   verify_part_copy <label> <dump> <manifest> <part_id> <reference_restore_list>
+verify_part_copy() {
+  local label="$1" dump="$2" manifest="$3" part_id="$4" reference_list="$5" actual_size actual_sha status=0 schema table
+  if ! read_part_manifest "$manifest" "$part_id"; then
+    log "verify $label: part manifest missing or invalid: $manifest"; return 1
+  fi
+  actual_size="$(stat -c '%s' "$dump" 2>/dev/null || echo missing)"
+  if [[ "$actual_size" != "${PART_FIELDS[0]}" ]]; then
+    log "verify $label: size mismatch: manifest=${PART_FIELDS[0]} actual=$actual_size"; return 1
+  fi
+  actual_sha="$(sha256sum "$dump" | awk '{print $1}')" || status=$?
+  if [[ "$status" -ne 0 || "$actual_sha" != "${PART_FIELDS[1]}" ]]; then
+    log "verify $label: sha256 mismatch: manifest=${PART_FIELDS[1]} actual=${actual_sha:-unreadable}"; return 1
+  fi
+  schema="${PART_FIELDS[4]%%.*}"; table="${PART_FIELDS[4]#*.}"
+  VERIFY_TMP="$(mktemp "${TMPDIR:-/tmp}/agent-memory-verify.XXXXXX")"
+  docker exec -i "$CONTAINER_NAME" pg_restore --list < "$dump" > "$VERIFY_TMP" 2>/dev/null || status=$?
+  if [[ "$status" -ne 0 ]] || ! grep -qE "^[0-9]+;.* TABLE DATA $schema $table " "$VERIFY_TMP"; then
+    log "verify $label: pg_restore --list failed or has no TABLE DATA for ${PART_FIELDS[4]} (exit=$status)"
+    rm -f -- "$VERIFY_TMP"; VERIFY_TMP=""; return 1
+  fi
+  if [[ ! -s "$reference_list" ]] || ! cmp -s <(restore_list_entries "$VERIFY_TMP") <(restore_list_entries "$reference_list"); then
+    log "verify $label: pg_restore --list differs from the list taken at dump time: $reference_list"
+    rm -f -- "$VERIFY_TMP"; VERIFY_TMP=""; return 1
+  fi
+  rm -f -- "$VERIFY_TMP"; VERIFY_TMP=""
+  log "verify $label: ok size_bytes=$actual_size sha256=$actual_sha rows=${PART_FIELDS[2]} fingerprint=${PART_FIELDS[3]}"
+}
+
+# The part the published backup pairs with: PUB_PART_ID and PUB_PART_FP (from the part's own manifest), else empty.
+published_part() {
+  PUB_PART_ID=""; PUB_PART_FP=""
+  local latest split=()
+  latest="$(tr -d '\r\n' < "$DEST_ROOT/latest_backup_id.txt" 2>/dev/null || true)"
+  [[ -n "$latest" && -f "$DEST_ROOT/manifests/${latest}.manifest.json" ]] || return 1
+  mapfile -t split < <(manifest_split "$DEST_ROOT/manifests/${latest}.manifest.json")
+  [[ "${#split[@]}" -ge 1 && "${split[0]}" =~ ^agent_memory_[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+  read_part_manifest "$PARTS_DIR/${split[0]}.manifest.json" "${split[0]}" || return 1
+  PUB_PART_ID="${split[0]}"; PUB_PART_FP="${PART_FIELDS[3]}"
+}
+
+# Delete every published part except <keep_part> (empty: all, after a backup with no part). Refuses unless the
+# pointer names this run's backup and the kept part is present at its verified size.
+prune_superseded_parts() {
+  local keep="$1" pointer f id
+  [[ -d "$PARTS_DIR" ]] || return 0
+  if [[ "$DRY_RUN" != "1" ]]; then
+    pointer="$(tr -d '\r\n' < "$DEST_ROOT/latest_backup_id.txt" 2>/dev/null || true)"
+    if [[ "$pointer" != "$BACKUP_ID" ]] || { [[ -n "$keep" ]] && ! { read_part_manifest "$PARTS_DIR/$keep.manifest.json" "$keep" &&
+         [[ "$(stat -c '%s' "$PARTS_DIR/$keep.dump" 2>/dev/null)" == "${PART_FIELDS[0]}" ]]; }; }; then
+      raise_alert error "refusing to delete older parts: pointer=${pointer:-none} keep=${keep:-none}"
+      CLEANUP_FAILURES=$((CLEANUP_FAILURES + 1))
+      return 1
+    fi
+    if [[ -f "$RETENTION_HOLD_FILE" ]]; then
+      log "WARN: retention hold present ($RETENTION_HOLD_FILE); superseded parts kept"
+      return 0
+    fi
+  fi
+  shopt -s nullglob
+  for f in "$PARTS_DIR"/agent_memory_*; do
+    id="$(basename "$f")"; id="${id%%.*}"
+    [[ -n "$keep" && "$id" == "$keep" ]] && continue
+    remove_path file "superseded part" "$f" || true
+  done
+  shopt -u nullglob
+}
+
+# A pending stage's part: "" when it is usable (its own new part, or the published part it pairs with, verified),
+# else the reason it is not.
+pending_part_problem() {
+  local stage="$1" id="$2" split=()
+  mapfile -t split < <(manifest_split "$stage/${id}.manifest.json")
+  if ! split_on; then
+    [[ "${#split[@]}" -eq 0 ]] || echo "pending backup pairs with a part, and SPLIT_TABLE is now empty"
+    return 0
+  fi
+  [[ "${#split[@]}" -ge 1 ]] || { echo "pending backup has no part, and SPLIT_TABLE is set"; return 0; }
+  if [[ "${split[0]}" == "$id" ]]; then
+    verify_part_copy "pending part" "$stage/${id}.part.dump" "$stage/${id}.part.manifest.json" "$id" "$stage/${id}.part.restore.list" \
+      >/dev/null 2>&1 || echo "pending part did not verify: $stage/${id}.part.dump"
+  else
+    verify_part_copy "published part ${split[0]}" "$PARTS_DIR/${split[0]}.dump" "$PARTS_DIR/${split[0]}.manifest.json" "${split[0]}" \
+      "$PARTS_DIR/${split[0]}.restore.list" >/dev/null 2>&1 || echo "the published part ${split[0]} the pending backup pairs with did not verify"
+  fi
+}
+
 json_write() {
   # json_write <path> <key=value>... ; values are strings, written atomically.
   local path="$1"; shift
@@ -1006,12 +1239,23 @@ load_pending_stage() {
     elif [[ "$DRY_RUN" != "1" || "$DRY_RUN_HASH" == "1" ]] &&
          [[ "$(sha256sum "$stage/${id}.dump" | awk '{print $1}')" != "${MANIFEST_FIELDS[1]}" ]]; then
       reason="pending dump checksum mismatch: $stage"
+    elif [[ "$DRY_RUN" != "1" || "$DRY_RUN_HASH" == "1" ]]; then
+      # 3.5.0: its part (its own, or the published one it pairs with) must verify too.
+      local saved=("${MANIFEST_FIELDS[@]}")
+      reason="$(pending_part_problem "$stage" "$id")"
+      MANIFEST_FIELDS=("${saved[@]}")
     fi
   fi
 
   if [[ -z "$reason" ]]; then
     TMP_DIR="$stage"; BACKUP_ID="$id"
     PENDING_FIELDS=("${MANIFEST_FIELDS[@]}")
+    if split_on; then
+      local split=()
+      mapfile -t split < <(manifest_split "$stage/${id}.manifest.json")
+      PART_ID="${split[0]:-}"
+      [[ "$PART_ID" == "$id" ]] && NEW_PART=1 || NEW_PART=0
+    fi
     return 0
   fi
 
@@ -1049,6 +1293,7 @@ on_exit() {
     STEP_PID=""
   fi
   [[ -n "$VERIFY_TMP" ]] && rm -f -- "$VERIFY_TMP"
+  snap_close
   if [[ "$DRY_RUN" == "1" ]]; then
     exit "$status"
   fi
@@ -1067,6 +1312,7 @@ on_exit() {
     # 3.4.0 (DEST_LOCAL=1): the dump was moved, not copied, out of its stage. Move it back before anything below
     # deletes this run's unpublished files.
     return_dump_to_stage
+    return_part_to_stage
     # A publication interrupted before the pointer swap is rolled back: the
     # previous backup stays the published one and the stage is retried later.
     if [[ "$PHASE" == "publish" && -n "$BACKUP_ID" ]]; then
@@ -1074,6 +1320,12 @@ on_exit() {
       for moved in "$DEST_ROOT/dumps/${BACKUP_ID}.dump" "$DEST_ROOT/manifests/${BACKUP_ID}.manifest.json"                    "$DEST_ROOT/restore-lists/${BACKUP_ID}.restore.list" "$DEST_ROOT/latest_backup_id.txt.tmp"; do
         [[ -e "$moved" ]] && remove_path file "unfinished publication" "$moved"
       done
+      # 3.5.0: only a part this run made; a published part it paired with is never touched here.
+      if [[ "$NEW_PART" == "1" && "$PART_ID" == "$BACKUP_ID" ]]; then
+        for moved in "$PARTS_DIR/${BACKUP_ID}.dump" "$PARTS_DIR/${BACKUP_ID}.manifest.json" "$PARTS_DIR/${BACKUP_ID}.restore.list"; do
+          [[ -e "$moved" ]] && remove_path file "unfinished publication of the part" "$moved"
+        done
+      fi
     fi
     # Unpublished: this run's destination copy is a confirmed failed transfer.
     if [[ "$TRANSFER_STARTED" == "1" && -n "$DEST_INCOMING" && "$DEST_INCOMING" == "$DEST_ROOT"/incoming/agent_memory_* && -e "$DEST_INCOMING" ]]; then
@@ -1133,7 +1385,7 @@ write_latest_state() {
   "event_count": $event_count,
   "payload_archive_count": $archive_count,
   "latest_event_id": $latest_event_id,
-  "database_size": "$db_size",
+  "database_size": "$db_size",${LATEST_SPLIT_JSON:-}
   "destination_root": "$DEST_ROOT",
   "publish": "$([[ "$DEST_LOCAL" == "1" ]] && echo local-move || echo paced-copy)",
   "bwlimit_kbps": $BWLIMIT_KBPS,
@@ -1158,6 +1410,7 @@ run_backup_locked() {
   ensure_mount
   validate_destination_mode
   validate_pacing_config
+  validate_split_config
   local low_space=""
   if low_space="$(low_free_space)"; then
     die "refusing to stage or copy: $low_space; the previously published backup and any pending stage are kept"
@@ -1234,16 +1487,63 @@ run_backup_locked() {
     tmp_restore_list="$TMP_DIR/${backup_id}.restore.list"
 
     log "collecting source database metadata"
-    event_count="$(psql_scalar 'select count(*) from public.agent_memory_events;')"
-    archive_count="$(psql_scalar "select case when to_regclass('public.agent_memory_payload_archives') is null then 0 else (select count(*) from public.agent_memory_payload_archives) end;")"
-    latest_event_id="$(psql_scalar 'select coalesce(max(id), 0) from public.agent_memory_events;')"
+    local split_json="" split_fp="" split_rows=""
+    if split_on; then
+      # 3.5.0: one exported snapshot for the counts, the fingerprint and both dumps.
+      PHASE="snapshot"
+      snap_open
+      log "exported snapshot $SNAPSHOT; counting and fingerprinting $SPLIT_TABLE inside it"
+      local counts
+      counts="$(snap_line "select count(*) || '|' || (select count(*) from public.agent_memory_payload_archives) || '|' || coalesce(max(id), 0) from public.agent_memory_events;")"
+      [[ "$counts" =~ ^([0-9]+)\|([0-9]+)\|([0-9]+)$ ]] || die "snapshot counts: unexpected psql output: $counts"
+      event_count="${BASH_REMATCH[1]}"; archive_count="${BASH_REMATCH[2]}"; latest_event_id="${BASH_REMATCH[3]}"
+      split_fp="$(snap_line "$(split_fingerprint_sql)")"
+      [[ "$split_fp" =~ ^([0-9]+)\|[0-9a-f]{32}$ ]] || die "fingerprint of $SPLIT_TABLE: unexpected psql output: $split_fp"
+      split_rows="${BASH_REMATCH[1]}"
+      if published_part && [[ "$PUB_PART_FP" == "$split_fp" ]] &&
+         verify_part_copy "published part $PUB_PART_ID" "$PARTS_DIR/$PUB_PART_ID.dump" "$PARTS_DIR/$PUB_PART_ID.manifest.json" \
+           "$PUB_PART_ID" "$PARTS_DIR/$PUB_PART_ID.restore.list"; then
+        PART_ID="$PUB_PART_ID"; NEW_PART=0
+        log "$SPLIT_TABLE is unchanged since part $PART_ID (fingerprint $split_fp); the new backup pairs with it"
+      else
+        PART_ID="$backup_id"; NEW_PART=1
+        log "$SPLIT_TABLE needs a new part: fingerprint $split_fp, published part ${PUB_PART_ID:-none} ${PUB_PART_FP:+(fingerprint $PUB_PART_FP)}"
+        local part_bytes part_kb main_kb
+        part_bytes="${PART_FIELDS[0]:-}"
+        [[ -n "$PUB_PART_ID" && "$part_bytes" =~ ^[0-9]+$ ]] ||
+          part_bytes="$(psql_scalar "select pg_total_relation_size('$SPLIT_TABLE');")"
+        part_kb="$(expected_dump_kb "$part_bytes")"; main_kb="$(expected_dump_kb "$expected_size")"
+        local_available_kb="$(available_kb_of "$LOCAL_STAGING")"
+        (( local_available_kb >= main_kb + part_kb + LOCAL_MIN_FREE_KB )) ||
+          die "local staging has no room for the dump and a new part: available_kb=$local_available_kb expected_dump_kb=$main_kb expected_part_kb=$part_kb floor=$LOCAL_MIN_FREE_KB ($LOCAL_STAGING)"
+        log "local staging capacity verified for the dump and a new part: available_kb=$local_available_kb expected_dump_kb=$main_kb expected_part_kb=$part_kb"
+      fi
+      split_json="$(printf '\n  "split_table": "%s",\n  "split_part_id": "%s",\n  "split_fingerprint": "%s",\n  "split_rows": %s,\n  "snapshot": "%s",' \
+        "$SPLIT_TABLE" "$PART_ID" "$split_fp" "$split_rows" "$SNAPSHOT")"
+    else
+      event_count="$(psql_scalar 'select count(*) from public.agent_memory_events;')"
+      archive_count="$(psql_scalar "select case when to_regclass('public.agent_memory_payload_archives') is null then 0 else (select count(*) from public.agent_memory_payload_archives) end;")"
+      latest_event_id="$(psql_scalar 'select coalesce(max(id), 0) from public.agent_memory_events;')"
+    fi
     db_size="$(psql_scalar 'select pg_size_pretty(pg_database_size(current_database()));')"
     started_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-    log "creating local custom-format pg_dump for $backup_id"
-    docker exec "$CONTAINER_NAME" sh -lc \
-      'pg_dump -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" --format=custom --compress=6 --no-owner --no-acl' \
-      > "$tmp_dump"
+    PHASE="dump"
+    if split_on; then
+      log "creating local custom-format pg_dump for $backup_id without the data of $SPLIT_TABLE (snapshot $SNAPSHOT)"
+      dump_in_snapshot "$tmp_dump" --exclude-table-data="$SPLIT_TABLE" --format=custom --compress=6 --no-owner --no-acl
+      if [[ "$NEW_PART" == "1" ]]; then
+        log "creating the part: pg_dump --data-only of $SPLIT_TABLE (snapshot $SNAPSHOT, compress $SPLIT_COMPRESS)"
+        dump_in_snapshot "$TMP_DIR/${backup_id}.part.dump" --data-only --table="$SPLIT_TABLE" --format=custom \
+          --compress="$SPLIT_COMPRESS" --no-owner --no-acl
+      fi
+      snap_close
+    else
+      log "creating local custom-format pg_dump for $backup_id"
+      docker exec "$CONTAINER_NAME" sh -lc \
+        'pg_dump -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" --format=custom --compress=6 --no-owner --no-acl' \
+        > "$tmp_dump"
+    fi
 
     [[ -s "$tmp_dump" ]] || die "pg_dump produced an empty file"
 
@@ -1267,7 +1567,7 @@ run_backup_locked() {
   "sha256": "$source_sha256",
   "event_count": $event_count,
   "payload_archive_count": $archive_count,
-  "latest_event_id": $latest_event_id,
+  "latest_event_id": $latest_event_id,${split_json}
   "database_size": "$db_size",
   "destination_root": "$DEST_ROOT",
   "bwlimit_kbps": $BWLIMIT_KBPS,
@@ -1275,10 +1575,40 @@ run_backup_locked() {
   "script_version": "$SCRIPT_VERSION"
 }
 EOF
+    if [[ "$NEW_PART" == "1" ]]; then
+      local part_dump="$TMP_DIR/${backup_id}.part.dump" part_size part_sha
+      [[ -s "$part_dump" ]] || die "pg_dump of the part produced an empty file"
+      part_size="$(wc -c < "$part_dump" | tr -d ' ')"
+      part_sha="$(sha256sum "$part_dump" | awk '{print $1}')"
+      docker exec -i "$CONTAINER_NAME" pg_restore --list < "$part_dump" > "$TMP_DIR/${backup_id}.part.restore.list"
+      [[ -s "$TMP_DIR/${backup_id}.part.restore.list" ]] || die "pg_restore --list of the part produced no output"
+      cat > "$TMP_DIR/${backup_id}.part.manifest.json" <<EOF
+{
+  "part_id": "$backup_id",
+  "table": "$SPLIT_TABLE",
+  "database": "agent_memory",
+  "format": "pg_dump custom data-only",
+  "compression": $SPLIT_COMPRESS,
+  "snapshot": "$SNAPSHOT",
+  "started_at_utc": "$started_at",
+  "completed_dump_at_utc": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
+  "size_bytes": $part_size,
+  "sha256": "$part_sha",
+  "rows": $split_rows,
+  "fingerprint": "$split_fp",
+  "fingerprint_columns": "$SPLIT_FINGERPRINT_COLUMNS",
+  "script_version": "$SCRIPT_VERSION"
+}
+EOF
+    fi
     # The stage must verify against its own manifest before it is worth keeping.
     PHASE="verify-stage"
     verify_backup_copy "local stage" "$tmp_dump" "$tmp_manifest" "$backup_id" "$tmp_restore_list" ||
       die "the new local dump failed verification"
+    if [[ "$NEW_PART" == "1" ]]; then
+      verify_part_copy "local stage part" "$TMP_DIR/${backup_id}.part.dump" "$TMP_DIR/${backup_id}.part.manifest.json" "$backup_id" \
+        "$TMP_DIR/${backup_id}.part.restore.list" || die "the new part failed verification"
+    fi
   fi
 
   dest_incoming="$DEST_ROOT/incoming/$backup_id"
@@ -1299,6 +1629,14 @@ EOF
     log "moving $backup_id into $dest_incoming (local destination, DEST_LOCAL=1)"
     local_move "$tmp_dump" "$dest_incoming" || die "moving the dump into $dest_incoming failed"
     cp -- "$tmp_manifest" "$tmp_restore_list" "$dest_incoming/" || die "copying the manifest/restore list failed"
+    if [[ "$NEW_PART" == "1" ]]; then
+      # 3.5.0: the new part goes the same way, one rename.
+      mv -T -- "$TMP_DIR/${backup_id}.part.dump" "$dest_incoming/${backup_id}.part.dump" || die "moving the part into $dest_incoming failed"
+      MOVED_PART="$dest_incoming/${backup_id}.part.dump"
+      cp -- "$TMP_DIR/${backup_id}.part.manifest.json" "$TMP_DIR/${backup_id}.part.restore.list" "$dest_incoming/" ||
+        die "copying the part's manifest/restore list failed"
+      log "moved the verified part into $dest_incoming (one rename on the same filesystem; nothing copied)"
+    fi
   else
     log "copying $backup_id to $dest_incoming with rsync --bwlimit=$BWLIMIT_KBPS KiB/s in steps of ${PACE_STEP_SECONDS}s (pool gate $([[ "$PACE_GATE" == "1" ]] && echo "on: $POOL_STATE_FILE" || echo off), window ${TRANSFER_DEADLINE_EPOCH:+deadline }${TRANSFER_DEADLINE_EPOCH:-$TRANSFER_WINDOW_UTC UTC})"
     # Copy only the unpublished incoming dump sequentially: CIFS delta reconstruction
@@ -1328,9 +1666,29 @@ EOF
   cmp -s "$tmp_restore_list" "$dest_incoming/${backup_id}.restore.list" || die "destination restore list differs from the staged list"
   verify_backup_copy "destination" "$dest_incoming/${backup_id}.dump" "$dest_incoming/${backup_id}.manifest.json" "$backup_id" "$tmp_restore_list" ||
     die "destination copy failed verification; not publishing"
+  if [[ "$NEW_PART" == "1" ]]; then
+    cmp -s "$TMP_DIR/${backup_id}.part.manifest.json" "$dest_incoming/${backup_id}.part.manifest.json" ||
+      die "destination part manifest differs from the staged one"
+    verify_part_copy "destination part" "$dest_incoming/${backup_id}.part.dump" "$dest_incoming/${backup_id}.part.manifest.json" \
+      "$backup_id" "$TMP_DIR/${backup_id}.part.restore.list" || die "destination part failed verification; not publishing"
+  fi
 
   PHASE="publish"
   [[ ! -e "$dest_dump" && ! -e "$dest_manifest" && ! -e "$dest_restore_list" ]] || die "refusing to overwrite an existing published backup"
+  if [[ "$NEW_PART" == "1" ]]; then
+    # 3.5.0: the part lands before the main dump that names it; the pointer swap below still commits both.
+    mkdir -p "$PARTS_DIR"
+    [[ ! -e "$PARTS_DIR/${backup_id}.dump" && ! -e "$PARTS_DIR/${backup_id}.manifest.json" ]] || die "refusing to overwrite a published part"
+    mv "$dest_incoming/${backup_id}.part.restore.list" "$PARTS_DIR/${backup_id}.restore.list"
+    mv "$dest_incoming/${backup_id}.part.manifest.json" "$PARTS_DIR/${backup_id}.manifest.json"
+    mv "$dest_incoming/${backup_id}.part.dump" "$PARTS_DIR/${backup_id}.dump"
+    MOVED_PART="$PARTS_DIR/${backup_id}.dump"
+  elif split_on; then
+    # The part this backup pairs with must still be the verified one.
+    read_part_manifest "$PARTS_DIR/${PART_ID}.manifest.json" "$PART_ID" &&
+      [[ "$(stat -c '%s' "$PARTS_DIR/${PART_ID}.dump" 2>/dev/null)" == "${PART_FIELDS[0]}" ]] ||
+      die "the part $PART_ID this backup pairs with is missing or changed; not publishing"
+  fi
   # Same-filesystem renames. The restore list and manifest land first so a
   # published dump is never without them; the pointer swap is the commit.
   mv "$dest_incoming/${backup_id}.restore.list" "$dest_restore_list"
@@ -1342,15 +1700,22 @@ EOF
   printf '%s\n' "$backup_id" > "$DEST_ROOT/latest_backup_id.txt.tmp"
   mv "$DEST_ROOT/latest_backup_id.txt.tmp" "$DEST_ROOT/latest_backup_id.txt"
   PUBLISHED=1
+  if split_on && read_part_manifest "$PARTS_DIR/${PART_ID}.manifest.json" "$PART_ID"; then
+    LATEST_SPLIT_JSON="$(printf '\n  "split_table": "%s",\n  "split_part_id": "%s",\n  "split_part_path": "%s",\n  "split_part_size_bytes": %s,\n  "split_part_sha256": "%s",\n  "split_part_new": %s,' \
+      "$SPLIT_TABLE" "$PART_ID" "$PARTS_DIR/${PART_ID}.dump" "${PART_FIELDS[0]}" "${PART_FIELDS[1]}" "$([[ "$NEW_PART" == "1" ]] && echo true || echo false)")"
+  fi
   write_latest_state "$backup_id" "$dest_dump" "$dest_manifest" "$size_bytes" "$source_sha256" "$event_count" "$archive_count" "$latest_event_id" "$db_size" ||
     log "WARN: could not write $STATE_DIR/latest.json"
   log "published verified backup: $backup_id"
 
   PHASE="retention"
   prune_superseded_backups "$backup_id" "$size_bytes" || true
+  # 3.5.0: one verified copy of the part too: every part but the one this backup names (all of them without a part).
+  prune_superseded_parts "$PART_ID" || true
 
   PHASE="done"
   log "backup complete: $backup_id"
+  split_on && log "part: $PART_ID ($([[ "$NEW_PART" == "1" ]] && echo "new" || echo "unchanged, kept")) $PARTS_DIR/${PART_ID}.dump"
   log "events=$event_count latest_event_id=$latest_event_id payload_archives=$archive_count size_bytes=$size_bytes sha256=$source_sha256"
   log "dump=$dest_dump"
   log "manifest=$dest_manifest"
@@ -1397,11 +1762,27 @@ dry_run_report() {
   else
     log "DRY-RUN no published backup pointer yet"
   fi
+  local keep_part=""
+  if split_on; then
+    # 3.5.0: read outside a snapshot; the run reads it inside the one its dumps use.
+    local fp
+    fp="$(psql_scalar "$(split_fingerprint_sql)")"
+    if published_part && [[ "$PUB_PART_FP" == "$fp" ]]; then
+      keep_part="$PUB_PART_ID"
+      log "DRY-RUN split: $SPLIT_TABLE is unchanged since part $PUB_PART_ID (fingerprint $fp); a run would verify that part and pair the new dump with it"
+      [[ "$DRY_RUN_HASH" == "1" ]] && { verify_part_copy "published part $PUB_PART_ID" "$PARTS_DIR/$PUB_PART_ID.dump" \
+        "$PARTS_DIR/$PUB_PART_ID.manifest.json" "$PUB_PART_ID" "$PARTS_DIR/$PUB_PART_ID.restore.list" || log "DRY-RUN WARN: that part did not verify; a run would dump a new one"; }
+    else
+      keep_part="$new_id"
+      log "DRY-RUN split: $SPLIT_TABLE would get a new part (fingerprint now $fp, published part ${PUB_PART_ID:-none} ${PUB_PART_FP:+fingerprint $PUB_PART_FP}); the main dump leaves out its data"
+    fi
+  fi
   log "DRY-RUN after publishing $new_id, retention would remove:"
   if [[ -f "$RETENTION_HOLD_FILE" ]]; then
     log "DRY-RUN (retention hold present: nothing would be removed)"
   else
     prune_superseded_backups "$new_id" 0
+    prune_superseded_parts "$keep_part"
   fi
   [[ "$resumed" == "1" ]] && log "DRY-RUN would delete published local stage after publication: $TMP_DIR"
   log "DRY-RUN complete; nothing was changed"
@@ -1430,7 +1811,14 @@ verify_published() {
   [[ -n "$id" ]] || id="$(tr -d '\r\n' < "$DEST_ROOT/latest_backup_id.txt" 2>/dev/null || true)"
   [[ "$id" =~ ^agent_memory_[0-9]{8}T[0-9]{6}Z$ ]] || die "no valid backup id to verify: ${id:-none}"
   trap '[[ -n "$VERIFY_TMP" ]] && rm -f -- "$VERIFY_TMP"' EXIT
-  verify_backup_copy "published $id" "$DEST_ROOT/dumps/${id}.dump" "$DEST_ROOT/manifests/${id}.manifest.json" "$id" "$DEST_ROOT/restore-lists/${id}.restore.list"
+  verify_backup_copy "published $id" "$DEST_ROOT/dumps/${id}.dump" "$DEST_ROOT/manifests/${id}.manifest.json" "$id" "$DEST_ROOT/restore-lists/${id}.restore.list" || return 1
+  # 3.5.0: and the part it pairs with
+  local split=()
+  mapfile -t split < <(manifest_split "$DEST_ROOT/manifests/${id}.manifest.json")
+  [[ "${#split[@]}" -ge 1 ]] || return 0
+  verify_part_copy "part ${split[0]} of $id" "$PARTS_DIR/${split[0]}.dump" "$PARTS_DIR/${split[0]}.manifest.json" "${split[0]}" \
+    "$PARTS_DIR/${split[0]}.restore.list" || return 1
+  [[ "${PART_FIELDS[3]}" == "${split[1]}" ]] || { log "verify part ${split[0]}: its fingerprint ${PART_FIELDS[3]} differs from the one $id names (${split[1]})"; return 1; }
 }
 
 show_status() {
@@ -1466,6 +1854,14 @@ show_status() {
   else
     log "latest_backup_id: none"
   fi
+  if split_on; then
+    if published_part; then
+      log "split: $SPLIT_TABLE is backed up as part $PUB_PART_ID ($(stat -c '%s' "$PARTS_DIR/$PUB_PART_ID.dump" 2>/dev/null || echo missing) bytes, rows ${PART_FIELDS[2]}, fingerprint $PUB_PART_FP); fingerprint now $(psql_scalar "$(split_fingerprint_sql)")"
+    else
+      log "split: $SPLIT_TABLE is set; the published backup pairs with no part yet (the next run dumps one)"
+    fi
+  fi
+  [[ -d "$PARTS_DIR" ]] && log "published parts: $(find "$PARTS_DIR" -maxdepth 1 -name 'agent_memory_*.dump' -printf '%f ' 2>/dev/null)"
   local ids count
   ids="$(published_ids | tr '\n' ' ')"
   count="$(published_ids | grep -c . || true)"
@@ -1492,6 +1888,9 @@ list_backups() {
   find "$DEST_ROOT/dumps" -maxdepth 1 -name 'agent_memory_*.dump' -printf '%TY-%Tm-%Td %TH:%TM %s %p\n' |
     sort -r |
     sed -n '1,30p'
+  if [[ -d "$PARTS_DIR" ]]; then
+    find "$PARTS_DIR" -maxdepth 1 -name 'agent_memory_*.dump' -printf '%TY-%Tm-%Td %TH:%TM %s %p (part)\n' | sort -r | sed -n '1,30p'
+  fi
 }
 
 install_cron() {
@@ -1567,6 +1966,10 @@ Inspect archive:
 Restore into a scratch database first:
   docker exec "$CONTAINER_NAME" sh -lc 'createdb -U "\${POSTGRES_USER:-agent_memory}" agent_memory_restore_test'
   docker exec -i "$CONTAINER_NAME" sh -lc 'pg_restore -U "\${POSTGRES_USER:-agent_memory}" -d agent_memory_restore_test --no-owner --no-acl' < "$DEST_ROOT/dumps/<backup_id>.dump"
+
+A backup made with SPLIT_TABLE is a pair (3.5.0): its manifest names the part ("split_part_id"), and the main
+dump holds that table's definition but not its data. Restore the main dump first, then the part's data:
+  docker exec -i "$CONTAINER_NAME" sh -lc 'pg_restore -U "\${POSTGRES_USER:-agent_memory}" -d agent_memory_restore_test --data-only --no-owner --no-acl' < "$PARTS_DIR/<split_part_id>.dump"
 
 A throwaway restore container needs /dev/shm at least as large as maintenance_work_mem
 (docker run --shm-size 1600m ...) or max_parallel_maintenance_workers=0; with Docker's

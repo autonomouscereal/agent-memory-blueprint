@@ -27,12 +27,25 @@
 # was still open when pg_dump took its snapshot). The manifest counts are read a few seconds before pg_dump starts, so a
 # restore under them passes only when the adapter's receipts in the dump (PURGE_RECEIPTS_TABLE, receipt.purged) record
 # at least that many purges since the backup started. The other core tables keep the exact count.
+# 1.2.0 (2026-12-02): a backup made with SPLIT_TABLE (backup_agent_memory_pg.sh 3.5.0) is a pair. The test hashes the
+# main dump and the part its manifest names, restores the main dump and then the part's data, and checks the restored
+# table against the part's manifest: the same rows and fingerprint, and (SPLIT_PAYLOAD_SHA_COLUMNS) every value's
+# SHA-256 equal to its stored hash. The space rule counts the part in the nightly's need only when the live table's
+# fingerprint already differs from the part's (then the next nightly dumps a new part).
+# The serving watch pauses the restore instead of stopping the test: while the service is slow the restore
+# container is frozen (docker pause stops pg_restore and the server process it drives), and it is thawed when the
+# check clears. With SERVING_LOG_DB (a database in the live container holding the inference gate's request_log) the
+# check counts only answers of 100+ tokens that ran alone (no other request of the service writing at the same time)
+# and read under SERVING_ANEW_MAX prompt tokens anew, against a median of such answers from the SERVING_BASELINE_SECONDS
+# before the test started. Over 11-24..12-02, answers that ran alone were under 35 tok/s 1.1 % of the time, and those
+# that shared the engine with others 14-51 %, whatever their context length. RESTORE_TIMEOUT_SECONDS counts only the
+# time pg_restore runs; the restore stops TEST_LIMIT_RESERVE_SECONDS before TEST_LIMIT_SECONDS (the cron's limit).
 #
 #   restore_test_agent_memory.sh plan    space math and the steps, changes nothing
-#   restore_test_agent_memory.sh run     the test (exit 0 pass, 1 fail, 2 aborted for serving, 75 lock busy)
+#   restore_test_agent_memory.sh run     the test (exit 0 pass, 1 fail, 2 stopped while paused for serving, 75 lock busy)
 set -Eeuo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # Same rules as load_env_file in backup_agent_memory_pg.sh: KEY=VALUE lines, the environment wins over the file.
 load_env_file() {
@@ -84,14 +97,38 @@ PURGE_EVENT_TYPE="${PURGE_EVENT_TYPE:-family_ai_source_capture}"
 PURGE_SOURCE="${PURGE_SOURCE:-family_ai_own_install_scoped_adapter}"
 # A row live created this long before the dump started may still have been uncommitted at pg_dump's snapshot.
 IN_FLIGHT_SECONDS="${IN_FLIGHT_SECONDS:-900}"
+# 1.2.0: the split part (the same values as backup_agent_memory_pg.sh reads), and the columns that hold each value
+# and its hex SHA-256 ("payload chunk_sha256"; empty skips that check).
+SPLIT_TABLE="${SPLIT_TABLE:-}"
+SPLIT_FINGERPRINT_COLUMNS="${SPLIT_FINGERPRINT_COLUMNS:-}"
+SPLIT_PAYLOAD_SHA_COLUMNS="${SPLIT_PAYLOAD_SHA_COLUMNS:-}"
+# 1.2.0 serving watch: the request log's database in the live container (empty: SERVING_UNIT's journal, every answer
+# of 100+ tokens counted), its service name, the cut on tokens read anew, the baseline window, the check interval.
+SERVING_LOG_DB="${SERVING_LOG_DB:-}"
+SERVING_LOG_SERVICE="${SERVING_LOG_SERVICE:-strata}"
+SERVING_ANEW_MAX="${SERVING_ANEW_MAX:-16000}"
+SERVING_BASELINE_SECONDS="${SERVING_BASELINE_SECONDS:-7200}"
+WATCH_INTERVAL_SECONDS="${WATCH_INTERVAL_SECONDS:-60}"
+# The cron line's limit (timeout 21600) and the time kept back from it for the comparison and cleanup.
+TEST_LIMIT_SECONDS="${TEST_LIMIT_SECONDS:-21600}"
+TEST_LIMIT_RESERVE_SECONDS="${TEST_LIMIT_RESERVE_SECONDS:-1800}"
 
 STAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
 NAME="agent-memory-restore-test-$STAMP"
 LOOP_DEV=""
 CONTAINER_STARTED=0
+CONTAINER_PAUSED=0
 MOUNTED=0
 IMAGE_CREATED=0
 WORK_TMP=""
+PART_ID=""
+PART_DUMP=""
+PART_MANIFEST=""
+PART_BYTES=0
+PART_FP=""
+PART_ROWS=""
+PART_NEED_KB=0
+PART_CHANGED=""
 
 log() { printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 die() { log "ERROR: $*"; FAIL_REASON="$*"; exit 1; }
@@ -113,17 +150,81 @@ check_settings() {
     [[ "$t" =~ ^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$ ]] || die "not a schema.table name: $t"
   done
   [[ "$IN_FLIGHT_SECONDS" =~ ^[0-9]+$ ]] || die "IN_FLIGHT_SECONDS is not a whole number of seconds: $IN_FLIGHT_SECONDS"
+  if [[ -n "$SPLIT_TABLE" ]]; then
+    [[ "$SPLIT_TABLE" =~ ^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$ ]] || die "not a schema.table name: $SPLIT_TABLE"
+    for t in $SPLIT_FINGERPRINT_COLUMNS $SPLIT_PAYLOAD_SHA_COLUMNS; do
+      [[ "$t" =~ ^[a-z_][a-z0-9_]*$ ]] || die "not a column name: $t"
+    done
+    [[ -n "$SPLIT_FINGERPRINT_COLUMNS" ]] || die "SPLIT_TABLE needs SPLIT_FINGERPRINT_COLUMNS"
+    [[ -z "$SPLIT_PAYLOAD_SHA_COLUMNS" || "$(wc -w <<< "$SPLIT_PAYLOAD_SHA_COLUMNS")" -eq 2 ]] ||
+      die "SPLIT_PAYLOAD_SHA_COLUMNS is two columns: the value and its hex SHA-256"
+  fi
+  for t in SERVING_ANEW_MAX SERVING_BASELINE_SECONDS WATCH_INTERVAL_SECONDS TEST_LIMIT_SECONDS TEST_LIMIT_RESERVE_SECONDS RESTORE_TIMEOUT_SECONDS; do
+    [[ "${!t}" =~ ^[0-9]+$ ]] || die "$t is not a whole number: ${!t}"
+  done
+  [[ -z "$SERVING_LOG_DB" || "$SERVING_LOG_DB" =~ ^[a-z_][a-z0-9_]*$ ]] || die "not a database name: $SERVING_LOG_DB"
 }
 available_kb_of() { df -Pk "$1" | awk 'NR > 1 { v = $4 } END { print v }'; }
 
-serving_rates() {  # tok/s of finished SERVING_UNIT requests of >= 100 tokens since $1 (journal time), one per line
-  # Short answers are dominated by prompt reading, and overlapping requests slow each other, so only long answers
-  # are a fair speed sample (11-21: bursts of 10 requests in 34 s ran 20-50-token answers at 40-60 tok/s untouched).
+# The part's fingerprint, the same query as backup_agent_memory_pg.sh 3.5.0's split_fingerprint_sql; keep them identical.
+split_fingerprint_sql() {
+  local cols="" order="" c
+  for c in $SPLIT_FINGERPRINT_COLUMNS; do
+    cols+="${cols:+, }\"$c\"::text"; order+="${order:+, }\"$c\""
+  done
+  printf "select count(*) || '|' || md5(coalesce(string_agg(concat_ws(':', %s), ',' order by %s), '')) from %s;" \
+    "$cols" "$order" "$(quote_table "$SPLIT_TABLE")"
+}
+
+# serving_rates <since epoch> <until epoch>: tok/s of the service's answers that count, finished in [since, until),
+# one per line. Errors print nothing, so an unreadable log never stops or pauses the test.
+serving_rates() {
+  local since="$1" until="$2"
+  if [[ -n "$SERVING_LOG_DB" ]]; then
+    # The request log, read by its (service, received_at) index (no Strata request lasts an hour); whether an answer
+    # ran alone is decided here on those few rows, not by a join in the database.
+    docker exec -i -e SDB="$SERVING_LOG_DB" "$LIVE_CONTAINER" sh -c \
+      'psql -U "${POSTGRES_USER:-agent_memory}" -d "$SDB" -At -F "|" -v ON_ERROR_STOP=1 -q "$@"' psql \
+      -v svc="$SERVING_LOG_SERVICE" -v since="$(( since - 3600 ))" -v until="$until" 2>/dev/null <<'SQL' |
+begin transaction read only;
+set local statement_timeout = '20s';
+select extract(epoch from first_token_at)::bigint, extract(epoch from finished_at)::bigint,
+       coalesce((timings->>'predicted_n')::numeric, completion_tokens, 0),
+       case when (timings->>'predicted_ms')::numeric > 0
+            then round((timings->>'predicted_n')::numeric * 1000 / (timings->>'predicted_ms')::numeric, 2)
+            when finished_at > first_token_at
+            then round(completion_tokens / extract(epoch from finished_at - first_token_at)::numeric, 2) end,
+       coalesce((timings->>'prompt_n')::numeric, -1)
+  from request_log
+ where service = :'svc' and outcome = 'ok' and first_token_at is not null and finished_at is not null
+   and received_at >= to_timestamp(:since) and received_at < to_timestamp(:until);
+commit;
+SQL
+      tr -d '\r' | awk -F'|' -v since="$since" -v until="$until" -v cut="$SERVING_ANEW_MAX" '
+        NF >= 5 { n++; s[n] = $1; e[n] = $2; tok[n] = $3; rate[n] = $4; anew[n] = $5 }
+        END {
+          for (i = 1; i <= n; i++) {
+            if (e[i] < since || e[i] >= until || tok[i] < 100 || rate[i] == "" || anew[i] < 0 || anew[i] >= cut) continue
+            alone = 1
+            for (j = 1; j <= n; j++) if (j != i && s[j] < e[i] && e[j] > s[i]) { alone = 0; break }
+            if (alone) print rate[i]
+          }
+        }' || true
+    return 0
+  fi
+  # Without the request log: the journal's "done" lines of SERVING_UNIT, every answer of 100+ tokens.
   [[ -n "$SERVING_UNIT" ]] || return 0
-  journalctl -u "$SERVING_UNIT" --since "$1" --no-pager -o cat 2>/dev/null |
+  journalctl -u "$SERVING_UNIT" --since "@$since" --until "@$until" --no-pager -o cat 2>/dev/null |
     grep -oE 'done: [0-9]+ tokens in [0-9]+ s \([0-9.]+ tok/s\)' |
     awk '{ n = $2; r = $7; gsub(/\(/, "", r); if (n >= 100) print r }' || true
 }
+
+# The median ((n+1)/2-th smallest) of stdin, and how many values: "<median> <n>" ("- 0" when empty)
+median_of() { sort -n | awk '{ a[NR] = $1 } END { if (NR) print a[int((NR + 1) / 2)] " " NR; else print "- 0" }'; }
+
+# Pause and thaw the restore container (all of its processes, pg_restore and the Postgres backend it drives).
+pause_restore() { docker pause "$NAME" >/dev/null 2>&1 && CONTAINER_PAUSED=1; }
+resume_restore() { [[ "$CONTAINER_PAUSED" == "1" ]] || return 0; docker unpause "$NAME" >/dev/null 2>&1 && CONTAINER_PAUSED=0; }
 
 space_math() {
   LATEST_ID="$(tr -d '\r\n' < "$DEST_ROOT/latest_backup_id.txt")"
@@ -134,11 +235,35 @@ space_math() {
   LIVE_DB_BYTES="$(echo "select pg_database_size(current_database());" | live_sql)"
   IMAGE_GIB=$(( (LIVE_DB_BYTES + 1073741823) / 1073741824 + IMAGE_EXTRA_GIB ))
   IMAGE_KB=$(( IMAGE_GIB * 1048576 ))
-  NIGHTLY_NEED_KB=$(( DUMP_BYTES / 1024 * (100 + SIZE_HEADROOM_PERCENT) / 100 + LOCAL_MIN_FREE_KB ))
+  # 1.2.0: the part this backup pairs with. The next nightly dumps a new part only when the live table's fingerprint
+  # has changed since this part, so only then does its need count here.
+  local split=() live_fp=""
+  mapfile -t split < <(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); m.get("split_part_id") and print(m["split_part_id"])' "$MANIFEST" 2>/dev/null)
+  if [[ "${#split[@]}" -ge 1 ]]; then
+    [[ "${split[0]}" =~ ^agent_memory_[0-9]{8}T[0-9]{6}Z$ ]] || die "the manifest names an invalid part: ${split[0]}"
+    PART_ID="${split[0]}"
+    PART_DUMP="$DEST_ROOT/parts/$PART_ID.dump"
+    PART_MANIFEST="$DEST_ROOT/parts/$PART_ID.manifest.json"
+    PART_BYTES="$(stat -c %s "$PART_DUMP" 2>/dev/null || echo 0)"
+    PART_FP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$PART_MANIFEST" 2>/dev/null || true)"
+    PART_ROWS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rows"])' "$PART_MANIFEST" 2>/dev/null || true)"
+    if [[ -n "$SPLIT_TABLE" && -n "$SPLIT_FINGERPRINT_COLUMNS" ]]; then
+      live_fp="$(split_fingerprint_sql | live_sql 2>/dev/null || true)"
+    fi
+    if [[ -n "$live_fp" && "$live_fp" == "$PART_FP" ]]; then
+      PART_CHANGED=no
+    else
+      PART_CHANGED=yes
+      PART_NEED_KB=$(( PART_BYTES / 1024 * (100 + SIZE_HEADROOM_PERCENT) / 100 ))
+    fi
+  fi
+  NIGHTLY_NEED_KB=$(( DUMP_BYTES / 1024 * (100 + SIZE_HEADROOM_PERCENT) / 100 + PART_NEED_KB + LOCAL_MIN_FREE_KB ))
   STAGING_FREE_KB="$(available_kb_of "$STAGING_DRIVE")"
   [[ -e "$IMAGE_FILE" ]] && STAGING_FREE_KB=$(( STAGING_FREE_KB + $(stat -c %s "$IMAGE_FILE") / 1024 ))
   AFTER_KB=$(( STAGING_FREE_KB - IMAGE_KB ))
   log "space: staging_free=$((STAGING_FREE_KB / 1048576)) GiB image=$IMAGE_GIB GiB (live db $((LIVE_DB_BYTES / 1073741824)) GiB + $IMAGE_EXTRA_GIB) after=$((AFTER_KB / 1048576)) GiB nightly_need=$((NIGHTLY_NEED_KB / 1048576)) GiB (dump $((DUMP_BYTES / 1073741824)) GiB + ${SIZE_HEADROOM_PERCENT}% + floor $((LOCAL_MIN_FREE_KB / 1048576)) GiB)"
+  [[ -z "$PART_ID" ]] ||
+    log "space: part $PART_ID $((PART_BYTES / 1073741824)) GiB; live ${SPLIT_TABLE:-table} fingerprint ${live_fp:-unread} vs the part's ${PART_FP:-none}: $([[ "$PART_CHANGED" == "no" ]] && echo "unchanged, so the next nightly reuses the part" || echo "changed, so the next nightly dumps a new part (counted: $((PART_NEED_KB / 1048576)) GiB)")"
 }
 
 write_result() {
@@ -153,6 +278,8 @@ out = {"status": status, "detail": detail, "backup_id": "${LATEST_ID:-}", "dump_
        "dump_sha256_verified": "${SHA_OK:-no}" == "yes", "started_at_utc": "$STARTED_UTC", "finished_at_utc": finished,
        "image_gib": int("${IMAGE_GIB:-0}" or 0), "restored_db_bytes": int("${RESTORED_DB_BYTES:-0}" or 0),
        "pg_restore_seconds": int("${RESTORE_SECONDS:-0}" or 0), "serving_median_tok_s": "${SERVING_MEDIAN:-}",
+       "pg_restore_paused_seconds": int("${RESTORE_PAUSED_SECONDS:-0}" or 0), "pg_restore_pauses": int("${RESTORE_PAUSES:-0}" or 0),
+       "part_id": "${PART_ID:-}" or None, "part_bytes": int("${PART_BYTES:-0}" or 0), "part_changed_since": "${PART_CHANGED:-}" or None,
        "script": "restore_test_agent_memory.sh $VERSION", "host": os.uname().nodename, **counts}
 tmp = path + ".tmp"
 with open(tmp, "w") as f: json.dump(out, f, indent=2); f.write("\n")
@@ -170,6 +297,8 @@ cleanup() {
   local rc=$?
   set +e
   trap '' HUP INT TERM
+  # 1.2.0: a frozen container is thawed first, so its removal never waits on it.
+  [[ "$CONTAINER_PAUSED" == "1" ]] && resume_restore && log "thawed container $NAME"
   [[ "$CONTAINER_STARTED" == "1" ]] && docker rm -f "$NAME" >/dev/null 2>&1 && log "removed container $NAME"
   if [[ "$MOUNTED" == "1" ]]; then
     for _ in 1 2 3 4 5; do sudo -n umount "$MOUNT_DIR" 2>/dev/null && break; sleep 3; done
@@ -216,14 +345,40 @@ run_locked() {
   [[ "$(sha256sum "$DUMP" | awk '{print $1}')" == "$manifest_sha" ]] || die "dump sha256 differs from the manifest"
   SHA_OK=yes
   log "dump sha256 matches the manifest"
+  if [[ -n "$PART_ID" ]]; then
+    # 1.2.0: the part the backup pairs with, against its own manifest.
+    local part_size part_sha
+    part_size="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size_bytes"])' "$PART_MANIFEST" 2>/dev/null || true)"
+    part_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PART_MANIFEST" 2>/dev/null || true)"
+    [[ -n "$part_size" && "$PART_BYTES" == "$part_size" ]] || die "part $PART_ID: size $PART_BYTES differs from its manifest ${part_size:-unreadable}"
+    log "hashing the part $PART_DUMP"
+    [[ "$(sha256sum "$PART_DUMP" | awk '{print $1}')" == "$part_sha" ]] || die "part $PART_ID: sha256 differs from its manifest"
+    log "part sha256 matches its manifest ($PART_ROWS rows, fingerprint $PART_FP)"
+  fi
 
-  local threshold=""
-  if [[ -n "$SERVING_UNIT" ]]; then
-    SERVING_MEDIAN="$(serving_rates '-24 hours' | sort -n | awk '{ a[NR] = $1 } END { if (NR >= 20) print a[int(NR / 2) + 1]; else print 85 }')"
+  # 1.2.0: the watch's reference speed, from the answers that count in the SERVING_BASELINE_SECONDS before this test
+  # (at least 20), else the last 24 hours, else 85 tok/s.
+  local threshold="" watch_on=0 now0 base_line
+  if [[ -n "$SERVING_LOG_DB" || -n "$SERVING_UNIT" ]]; then
+    watch_on=1
+    now0=$(date +%s)
+    base_line="$(serving_rates $(( now0 - SERVING_BASELINE_SECONDS )) "$now0" | median_of)"
+    if (( ${base_line#* } >= 20 )); then
+      SERVING_MEDIAN="${base_line% *}"
+    else
+      base_line="$(serving_rates $(( now0 - 86400 )) "$now0" | median_of)"
+      (( ${base_line#* } >= 20 )) && SERVING_MEDIAN="${base_line% *}" || SERVING_MEDIAN=85
+    fi
     threshold="$(awk -v m="$SERVING_MEDIAN" -v f="$WATCH_FRACTION" 'BEGIN { printf "%.1f", m * f }')"
-    log "$SERVING_UNIT 24 h median ${SERVING_MEDIAN} tok/s (answers of 100+ tokens); the test stops if, over the last 20 minutes, at least 4 such answers have a median under $threshold tok/s"
+    local source_text
+    if [[ -n "$SERVING_LOG_DB" ]]; then
+      source_text="the request log in $SERVING_LOG_DB ($SERVING_LOG_SERVICE answers of 100+ tokens that ran alone and read under $SERVING_ANEW_MAX tokens anew)"
+    else
+      source_text="the journal of $SERVING_UNIT (answers of 100+ tokens)"
+    fi
+    log "serving watch on $source_text: reference median ${SERVING_MEDIAN} tok/s (${base_line#* } answers); while the last 20 minutes hold at least 4 such answers with a median under $threshold tok/s the restore is paused, and it resumes when that clears"
   else
-    log "serving watch off (SERVING_UNIT is not set)"
+    log "serving watch off (neither SERVING_LOG_DB nor SERVING_UNIT is set)"
   fi
 
   WORK_TMP="$(mktemp -d /tmp/agent-memory-restore-test.XXXXXX)"
@@ -238,7 +393,7 @@ run_locked() {
   docker run -d --name "$NAME" --label agent-memory.restore-test=1 --network none --cpus "$CPUS" --cpu-shares 128 \
     --memory "$MEMORY" --memory-swap "$MEMORY" --shm-size 1g \
     -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agent_memory \
-    -v "$MOUNT_DIR/pgdata:/var/lib/postgresql/data" -v "$DUMP:/backup.dump:ro" "$image_id" \
+    -v "$MOUNT_DIR/pgdata:/var/lib/postgresql/data" -v "$DUMP:/backup.dump:ro" ${PART_ID:+-v "$PART_DUMP:/part.dump:ro"} "$image_id" \
     postgres -c listen_addresses= -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
     -c wal_level=minimal -c max_wal_senders=0 -c max_wal_size=4GB -c shared_buffers=1GB \
     -c maintenance_work_mem=3GB -c max_parallel_maintenance_workers=0 -c autovacuum=off >/dev/null
@@ -252,37 +407,91 @@ run_locked() {
   done
   [[ "$ready" == "1" ]] || die "the throwaway Postgres did not start"
 
-  log "pg_restore -j 2 of $LATEST_ID into $NAME"
-  local t0 watch_since restore_pid rc=0 slow window_start
-  t0=$(date +%s); watch_since="$(date '+%Y-%m-%d %H:%M:%S')"
-  docker exec "$NAME" pg_restore -U postgres -d agent_memory --no-owner --no-acl --exit-on-error -j 2 /backup.dump \
-    > "$WORK_TMP/pg_restore.out" 2>&1 &
+  log "pg_restore -j 2 of $LATEST_ID into $NAME${PART_ID:+, then pg_restore --data-only of part $PART_ID}"
+  local t0 restore_pid rc=0 window_start now last ran=0 paused_s=0 pauses=0 check deadline
+  t0=$(date +%s); last=$t0
+  # The restore phase ends TEST_LIMIT_RESERVE_SECONDS before the cron's limit, so a long pause ends with a result.
+  deadline=$(( $(date -d "$STARTED_UTC" +%s) + TEST_LIMIT_SECONDS - TEST_LIMIT_RESERVE_SECONDS ))
+  (
+    docker exec "$NAME" pg_restore -U postgres -d agent_memory --no-owner --no-acl --exit-on-error -j 2 /backup.dump || exit $?
+    if [[ -n "$PART_ID" ]]; then
+      log "main dump restored; pg_restore --data-only of part $PART_ID" >&2
+      docker exec "$NAME" pg_restore -U postgres -d agent_memory --data-only --no-owner --no-acl --exit-on-error /part.dump || exit $?
+    fi
+  ) > "$WORK_TMP/pg_restore.out" 2>&1 &
   restore_pid=$!
   while kill -0 "$restore_pid" 2>/dev/null; do
-    sleep 60
-    if (( $(date +%s) - t0 > RESTORE_TIMEOUT_SECONDS )); then
-      kill "$restore_pid" 2>/dev/null; FAIL_REASON="pg_restore exceeded ${RESTORE_TIMEOUT_SECONDS}s"; die "$FAIL_REASON"
+    sleep "$WATCH_INTERVAL_SECONDS"
+    now=$(date +%s)
+    if [[ "$CONTAINER_PAUSED" == "1" ]]; then paused_s=$(( paused_s + now - last )); else ran=$(( ran + now - last )); fi
+    last=$now
+    kill -0 "$restore_pid" 2>/dev/null || break
+    if (( ran > RESTORE_TIMEOUT_SECONDS )); then
+      resume_restore; kill "$restore_pid" 2>/dev/null
+      die "pg_restore ran over ${RESTORE_TIMEOUT_SECONDS}s (paused ${paused_s}s besides)"
     fi
-    # Window: the last 20 minutes, never earlier than the restore's start.
-    window_start="$(date -d '-20 min' '+%Y-%m-%d %H:%M:%S')"
-    [[ "$window_start" < "$watch_since" ]] && window_start="$watch_since"
-    [[ -n "$SERVING_UNIT" ]] || continue
-    slow="$(serving_rates "$window_start" | sort -n |
-      awk -v t="$threshold" '{ a[NR] = $1 } END { if (NR >= 4 && a[int((NR + 1) / 2)] < t) print a[int((NR + 1) / 2)] " over " NR; else print "" }')"
-    if [[ -n "$slow" ]]; then
-      log "$SERVING_UNIT slowed: median $slow answers in 20 min, under $threshold tok/s; stopping the test"
+    if (( now >= deadline )); then
+      if [[ "$CONTAINER_PAUSED" == "1" ]]; then resume_restore && log "thawed $NAME to stop the restore"; fi
       kill "$restore_pid" 2>/dev/null || true
-      RESULT_WRITTEN=1; write_result aborted "$SERVING_UNIT slowed during the restore (median $slow answers of 100+ tokens, under $threshold tok/s)"
+      log "the restore phase reached its limit ($((TEST_LIMIT_SECONDS - TEST_LIMIT_RESERVE_SECONDS))s after the start): pg_restore ran ${ran}s and was paused ${paused_s}s in $pauses pause(s) for the serving watch; stopping the test"
+      RESULT_WRITTEN=1
+      write_result aborted "the restore did not finish before the test's limit: pg_restore ran ${ran}s and was paused ${paused_s}s in $pauses pause(s) while the served model was slow"
       exit 2
     fi
+    [[ "$watch_on" == "1" ]] || continue
+    # Window: the last 20 minutes, never earlier than the restore's start.
+    window_start=$(( now - 1200 )); (( window_start < t0 )) && window_start=$t0
+    check="$(serving_rates "$window_start" "$now" | median_of)"
+    if (( ${check#* } >= 4 )) && awk -v m="${check% *}" -v t="$threshold" 'BEGIN { exit !(m < t) }'; then
+      if [[ "$CONTAINER_PAUSED" != "1" ]]; then
+        if pause_restore; then
+          pauses=$(( pauses + 1 ))
+          log "serving slowed: median ${check% *} tok/s over ${check#* } answers in 20 min, under $threshold; paused the restore (pause $pauses, docker pause $NAME)"
+        else
+          log "WARN: serving slowed (median ${check% *} over ${check#* }), and docker pause failed; the restore goes on"
+        fi
+      fi
+    elif [[ "$CONTAINER_PAUSED" == "1" ]]; then
+      if resume_restore; then
+        log "serving check cleared (median ${check% *} over ${check#* } answers in 20 min, threshold $threshold); resumed the restore after ${paused_s}s paused in all"
+      else
+        log "WARN: docker unpause failed; trying again at the next check"
+      fi
+    fi
   done
+  resume_restore
   wait "$restore_pid" || rc=$?
   RESTORE_SECONDS=$(( $(date +%s) - t0 ))
   if [[ "$rc" -ne 0 ]]; then
     tail -n 20 "$WORK_TMP/pg_restore.out" | sed 's/^/  pg_restore: /'
     die "pg_restore exited $rc after ${RESTORE_SECONDS}s"
   fi
-  log "pg_restore finished in ${RESTORE_SECONDS}s"
+  RESTORE_PAUSED_SECONDS=$paused_s; RESTORE_PAUSES=$pauses
+  log "pg_restore finished in ${RESTORE_SECONDS}s (paused ${paused_s}s in $pauses pause(s))"
+
+  # 1.2.0: the restored part against its manifest: rows and fingerprint, and every value's SHA-256.
+  : > "$WORK_TMP/part_problems.txt"; : > "$WORK_TMP/part_notes.txt"
+  if [[ -n "$PART_ID" && -n "$SPLIT_TABLE" ]]; then
+    local fp_restored bad_sha=""
+    fp_restored="$(split_fingerprint_sql | test_sql)"
+    if [[ "$fp_restored" == "$PART_FP" ]]; then
+      echo "part $PART_ID restored into $SPLIT_TABLE: ${fp_restored%%|*} rows, fingerprint equal to its manifest" >> "$WORK_TMP/part_notes.txt"
+    else
+      echo "part $PART_ID: the restored $SPLIT_TABLE has fingerprint $fp_restored, its manifest $PART_FP" >> "$WORK_TMP/part_problems.txt"
+    fi
+    if [[ -n "$SPLIT_PAYLOAD_SHA_COLUMNS" ]]; then
+      local value_col sha_col
+      read -r value_col sha_col <<< "$SPLIT_PAYLOAD_SHA_COLUMNS"
+      bad_sha="$(echo "select count(*) filter (where encode(sha256(\"$value_col\"), 'hex') is distinct from \"$sha_col\"), count(*) from $(quote_table "$SPLIT_TABLE");" | test_sql)"
+      if [[ "${bad_sha%%|*}" == "0" ]]; then
+        echo "part $PART_ID: every one of ${bad_sha#*|} values matches its stored SHA-256" >> "$WORK_TMP/part_notes.txt"
+      else
+        echo "part $PART_ID: ${bad_sha%%|*} of ${bad_sha#*|} restored values differ from their stored SHA-256" >> "$WORK_TMP/part_problems.txt"
+      fi
+    fi
+  elif [[ -n "$PART_ID" ]]; then
+    echo "part $PART_ID restored; SPLIT_TABLE is not set here, so it was not checked against its manifest" >> "$WORK_TMP/part_notes.txt"
+  fi
 
   RESTORED_DB_BYTES="$(echo 'select pg_database_size(current_database());' | test_sql)"
   # Exact count of every restored table, bounded by a key so rows written to live after the dump do not count:
@@ -493,6 +702,14 @@ for t, r in sorted(restored.items()):
 for t in core:
     if t not in restored:
         problems.append(f"{t}: missing from the restore")
+# 1.2.0: the part's checks (rows, fingerprint, values against their SHA-256), written by the shell above.
+part_checked = False
+for name, target in (("part_problems.txt", problems), ("part_notes.txt", notes)):
+    path = os.path.join(work, name)
+    if os.path.exists(path):
+        lines = [line.strip() for line in open(path) if line.strip()]
+        target.extend(lines)
+        part_checked = part_checked or bool(lines)
 ev = restored.get(EVENTS, {}).get("rows", -1)
 ar = restored.get(ARCHIVES, {}).get("rows", -1)
 # The manifest counts are read seconds before pg_dump starts; the adapter's purges in between are in its receipts.
@@ -518,6 +735,8 @@ for t, label in ((EVENTS, "events"), (ARCHIVES, "payload archives")):
     e = tables.get(t, {})
     if "deleted_by_capture" in e:
         parts.append(f"{label} id by id, {e['deleted_by_capture']} deleted since by capture, {e['in_flight_at_dump']} in flight")
+if part_checked:
+    parts.append("part restored and checked")
 summary = "; ".join(parts) if not problems else problems[0] + (f" (and {len(problems) - 1} more)" if len(problems) > 1 else "")
 print(("pass" if not problems else "fail") + "\t" + summary)
 PY
@@ -549,5 +768,5 @@ case "${1:-}" in
     exit "$rc"
     ;;
   run-locked) run_locked ;;
-  *) sed -n '2,32p' "$0"; exit 2 ;;
+  *) sed -n '2,45p' "$0"; exit 2 ;;
 esac

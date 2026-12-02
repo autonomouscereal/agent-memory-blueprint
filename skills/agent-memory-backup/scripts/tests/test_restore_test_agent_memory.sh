@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Tests for restore_test_agent_memory.sh's comparison with the live DB (1.1.0, 2026-12-02): agent_memory_events and
-# agent_memory_payload_archives id by id, the capture adapter's own purges allowed and nothing else, rows in flight at
-# the dump's snapshot, the manifest counts against the adapter's receipts, and the exact check kept on the other core
-# tables. Unlike the other two suites this one runs the real tools on the database host, on a small synthetic
-# agent_memory: docker (a synthetic "live" Postgres with no network and its data on tmpfs, from TEST_PG_IMAGE or the
-# image of the container named by TEST_IMAGE_FROM), sudo -n for the script's loop mount, mkfs.ext4 and python3.
-# Each scenario builds the synthetic DB, publishes a dump with a manifest the way backup_agent_memory_pg.sh does
-# (counts, then started_at, then pg_dump), changes live as the scenario says, and runs `run` of a renamed copy of the
-# script under test with every path in a temp dir: its own lock, state, destination, image and mount point, and the
-# serving watch off. No real backup path, lock or live database is read or written.
-#   bash scripts/tests/test_restore_test_agent_memory.sh [path/to/restore_test_agent_memory.sh]
+# Tests for restore_test_agent_memory.sh 1.1.0-1.2.0 and backup_agent_memory_pg.sh 3.5.0's split backup, on a small
+# synthetic agent_memory on the database host.
+# 1.1.0: agent_memory_events and agent_memory_payload_archives id by id, the capture adapter's own purges allowed and
+# nothing else, rows in flight at the dump's snapshot, the manifest counts against the adapter's receipts, and the exact
+# check kept on the other core tables (scenarios 1-10).
+# 3.5.0 / 1.2.0: two-part backups made by the real backup script (SPLIT_TABLE: a new part, an unchanged part reused, a
+# changed part, a corrupted part replaced, a value whose stored hash is wrong), restored and checked (11-15), and the
+# serving watch that pauses the restore while the served model is slow and resumes it when that clears, on a request
+# log in the synthetic container (16-17).
+# Unlike the other two suites this one runs the real tools: docker (a synthetic "live" Postgres with no network and its
+# data on tmpfs, from TEST_PG_IMAGE or the image of the container named by TEST_IMAGE_FROM), sudo -n for the restore
+# test's loop mount, mkfs.ext4 and python3. Both scripts run as renamed copies with every path in a temp dir: their own
+# locks, state, destinations, stage, image and mount point; alerts go to no journal. No real backup path, lock or live
+# database is read or written.
+#   bash scripts/tests/test_restore_test_agent_memory.sh [path/to/restore_test_agent_memory.sh] [path/to/backup_agent_memory_pg.sh]
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$(readlink -f "${1:-$HERE/../restore_test_agent_memory.sh}")"
+BACKUP_SCRIPT="$(readlink -f "${2:-$HERE/../backup_agent_memory_pg.sh}")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/amrt-test.XXXXXX")"
 LIVE="amrt-synth-live-$$"
 IMAGE="${TEST_PG_IMAGE:-$(docker inspect -f '{{.Config.Image}}' "${TEST_IMAGE_FROM:-agent-memory-postgres}" 2>/dev/null || echo postgres:16)}"
@@ -26,17 +31,20 @@ cleanup() {
     docker inspect "$c" >/dev/null 2>&1 && docker rm -f "$c" >/dev/null 2>&1 && echo "# removed a leftover restore container $c"
   done
   docker rm -f "$LIVE" >/dev/null 2>&1
+  # KEEP_LOGS=<dir>: keep every scenario's log there.
+  [[ -n "${KEEP_LOGS:-}" ]] && mkdir -p "$KEEP_LOGS" && cp "$WORK"/*.out "$KEEP_LOGS"/ 2>/dev/null
   mountpoint -q "$WORK/mnt" && sudo -n umount "$WORK/mnt"
   for c in $(losetup -j "$WORK/staging/agent-memory-restore-test.ext4" 2>/dev/null | cut -d: -f1); do sudo -n losetup -d "$c"; done
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
 
-# The script under test runs as a renamed copy, so process checks that look for restore_test_agent_memory.sh do not
-# mistake a suite run for the weekly test.
+# The scripts under test run as renamed copies, so process checks that look for restore_test_agent_memory.sh or
+# backup_agent_memory_pg.sh do not mistake a suite run for the weekly test or the nightly.
 mkdir -p "$WORK/bin" "$WORK/staging" "$WORK/mnt" "$WORK/state"
 cp "$SCRIPT" "$WORK/bin/rt_under_test.sh"
-chmod +x "$WORK/bin/rt_under_test.sh"
+cp "$BACKUP_SCRIPT" "$WORK/bin/bk_under_test.sh"
+chmod +x "$WORK/bin/rt_under_test.sh" "$WORK/bin/bk_under_test.sh"
 : > "$WORK/empty.env"
 
 check() {
@@ -179,7 +187,7 @@ run_test() {
   rm -f "$WORK/state/restore-test-latest.json"
   env AGENT_MEMORY_BACKUP_ENV="$WORK/empty.env" DEST_ROOT="$DEST" STAGING_DRIVE="$WORK/staging" MOUNT_DIR="$WORK/mnt" \
     STATE_DIR="$WORK/state" LOCK_FILE="$WORK/test.lock" LOCK_WAIT_SECONDS=5 LIVE_CONTAINER="$LIVE" SERVING_UNIT= \
-    LOCAL_MIN_FREE_KB=1048576 IMAGE_EXTRA_GIB=1 CPUS=1 MEMORY=2g RESTORE_TIMEOUT_SECONDS=900 \
+    LOCAL_MIN_FREE_KB=1048576 IMAGE_EXTRA_GIB=1 CPUS=1 MEMORY=2g RESTORE_TIMEOUT_SECONDS=900 WATCH_INTERVAL_SECONDS=2 "$@" \
     nice -n 10 "$WORK/bin/rt_under_test.sh" run > "$WORK/$SCEN.out" 2>&1
   RC=$?; OUT="$WORK/$SCEN.out"; RESULT="$WORK/state/restore-test-latest.json"
 }
@@ -188,7 +196,7 @@ echo "# script: $SCRIPT ($(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$SCRIPT"))"
 echo "# synthetic live: $LIVE from $IMAGE"
 bash -n "$SCRIPT"; check "script parses" true
 sudo -n true || { echo "FAIL - sudo -n is needed for the loop mount"; exit 1; }
-docker run -d --name "$LIVE" --network none --cpus 1 --memory 1g --tmpfs /var/lib/postgresql/data:rw,size=512m \
+docker run -d --name "$LIVE" --network none --cpus 1 --memory 2g --tmpfs /var/lib/postgresql/data:rw,size=1200m \
   -e POSTGRES_USER=agent_memory -e POSTGRES_DB=agent_memory -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null ||
   { echo "FAIL - could not start the synthetic live container"; exit 1; }
 for _ in $(seq 1 60); do
@@ -287,6 +295,169 @@ SCEN=coord; new_db; publish; echo 'delete from agent_coordination.messages where
 check "a coordination message deleted after the dump: exits 1" rc_is 1
 check "a coordination message deleted after the dump: result fail" status_is fail
 check "a coordination message deleted after the dump: named" says "problem: agent_coordination.messages: restored 5 live 4"
+
+# ---- 3.5.0 / 1.2.0: two-part backups made by the backup script, restored by the restore test ----------------------
+SPLIT_ENV=(SPLIT_TABLE=public.family_ai_capture_v3_carrier_chunks "SPLIT_FINGERPRINT_COLUMNS=carrier_key ordinal chunk_sha256")
+RESTORE_SPLIT_ENV=("${SPLIT_ENV[@]}" "SPLIT_PAYLOAD_SHA_COLUMNS=payload chunk_sha256")
+
+# media_tables <carriers> <chunks each> <bytes a chunk>: the capture's carrier and chunk tables, new carriers each call;
+# a chunk's chunk_sha256 is the SHA-256 of its payload (a repeated md5, so the dumps stay small).
+media_tables() {
+  lsql >/dev/null <<SQL
+create table if not exists public.family_ai_capture_v3_carriers (carrier_key text primary key, byte_size bigint not null,
+  storage text not null default 'chunked', created_at timestamptz not null default clock_timestamp());
+create table if not exists public.family_ai_capture_v3_carrier_chunks (
+  carrier_key text not null references public.family_ai_capture_v3_carriers(carrier_key) on delete cascade,
+  ordinal integer not null, chunk_sha256 text not null, payload bytea not null, primary key (carrier_key, ordinal));
+insert into public.family_ai_capture_v3_carriers (carrier_key, byte_size)
+  select 'c' || g || '-' || md5(random()::text), $2 * $3 from generate_series(1, $1) g;
+insert into public.family_ai_capture_v3_carrier_chunks (carrier_key, ordinal, chunk_sha256, payload)
+  select c.carrier_key, o, encode(sha256(p), 'hex'), p
+    from public.family_ai_capture_v3_carriers c cross join generate_series(0, $2 - 1) o
+    cross join lateral (select convert_to(left(repeat(md5(c.carrier_key || o::text), $3 / 32 + 1), $3), 'UTF8') as p) x
+   where not exists (select 1 from public.family_ai_capture_v3_carrier_chunks k where k.carrier_key = c.carrier_key);
+SQL
+}
+
+run_backup() {  # the renamed backup script with SPLIT_TABLE against the synthetic live DB, publishing in $WORK/bk
+  mkdir -p "$WORK/bk/dest" "$WORK/bk/staging" "$WORK/bk/state" "$WORK/bk/logs"
+  env AGENT_MEMORY_BACKUP_ENV="$WORK/empty.env" CONTAINER_NAME="$LIVE" MOUNTPOINT=/ DEST_LOCAL=1 \
+    DEST_ROOT="$WORK/bk/dest" LOCAL_STAGING="$WORK/bk/staging" STATE_DIR="$WORK/bk/state" LOG_DIR="$WORK/bk/logs" \
+    LOCK_FILE="$WORK/bk/backup.lock" LOCAL_MIN_FREE_KB=1048576 FREE_CHECK_PATHS=/ ALERT_SYSLOG=0 \
+    CAPACITY_PROBE_DELAY_SECONDS=0 "${SPLIT_ENV[@]}" "$@" \
+    nice -n 10 "$WORK/bin/bk_under_test.sh" run > "$WORK/bk-$SCEN.out" 2>&1
+  BK_RC=$?; OUT="$WORK/bk-$SCEN.out"
+  BK_ID="$(tr -d '\n' < "$WORK/bk/dest/latest_backup_id.txt" 2>/dev/null)"
+}
+bk_rc_is() { [[ "$BK_RC" == "$1" ]]; }
+part_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("split_part_id") or "")' "$WORK/bk/dest/manifests/$1.manifest.json" 2>/dev/null; }
+count_files() { find "$WORK/bk/dest/$1" -maxdepth 1 -name 'agent_memory_*.dump' | wc -l; }
+one_and_one() { [[ "$(count_files dumps)" == 1 && "$(count_files parts)" == 1 ]]; }
+main_has_no_chunk_data() { ! grep -q 'TABLE DATA public family_ai_capture_v3_carrier_chunks ' "$WORK/bk/dest/restore-lists/$BK_ID.restore.list"; }
+part_has_chunk_data() { grep -q 'TABLE DATA public family_ai_capture_v3_carrier_chunks ' "$WORK/bk/dest/parts/$(part_of "$BK_ID").restore.list"; }
+split_restore() { DEST="$WORK/bk/dest"; run_test "${RESTORE_SPLIT_ENV[@]}" "$@"; }
+
+# 11. The first backup with SPLIT_TABLE: a main dump without the chunks' data and a new part with only that data.
+SCEN=split1; new_db; media_tables 5 4 65536; run_backup
+P1="$(part_of "$BK_ID")"
+check "split, first backup: exits 0" bk_rc_is 0
+check "split, first backup: a new part" says "needs a new part"
+check "split, first backup: the part is this backup's own" test -n "$P1" -a "$P1" = "$BK_ID"
+check "split, first backup: one main dump and one part are published" one_and_one
+check "split, first backup: the main dump holds no chunk data" main_has_no_chunk_data
+check "split, first backup: the part holds the chunk data" part_has_chunk_data
+split_restore
+check "split, first backup restored: exits 0" rc_is 0
+check "split, first backup restored: result pass" status_is pass
+check "split, first backup restored: the part hashed against its manifest" says "part sha256 matches its manifest (20 rows"
+check "split, first backup restored: the restored table equals the part's manifest" says "20 rows, fingerprint equal to its manifest"
+check "split, first backup restored: every value matches its stored SHA-256" says "every one of 20 values matches its stored SHA-256"
+
+# 12. The chunks did not change: the next backup pairs with the same part, and only the old main dump is deleted.
+SCEN=split2; B1="$BK_ID"; hook_traffic 2; run_backup
+check "split, unchanged: exits 0" bk_rc_is 0
+check "split, unchanged: the published part is verified and reused" says "is unchanged since part $P1"
+check "split, unchanged: the new backup names that part" test "$(part_of "$BK_ID")" = "$P1"
+check "split, unchanged: the previous main dump is gone, one of each left" bash -c "[[ ! -e '$WORK/bk/dest/dumps/$B1.dump' && \$(find '$WORK/bk/dest/dumps' '$WORK/bk/dest/parts' -name '*.dump' | wc -l) == 2 ]]"
+split_restore
+check "split, unchanged backup restored: result pass" status_is pass
+check "split, unchanged: the next nightly's space need leaves the part out" says "unchanged, so the next nightly reuses the part"
+
+# 13. A new carrier: the next backup dumps a new part, and the old part goes only after the new pair is published.
+SCEN=split3; media_tables 1 3 65536; run_backup
+P3="$(part_of "$BK_ID")"
+check "split, changed: exits 0" bk_rc_is 0
+check "split, changed: a new part" says "needs a new part"
+check "split, changed: the backup names its own new part" test "$P3" = "$BK_ID"
+check "split, changed: the old part is deleted after the publish" bash -c "[[ ! -e '$WORK/bk/dest/parts/$P1.dump' ]] && grep -q 'deleted superseded part: .*$P1.dump' '$OUT'"
+check "split, changed: one main dump and one part are published" one_and_one
+split_restore
+check "split, changed backup restored: result pass" status_is pass
+check "split, changed backup restored: 23 values checked" says "every one of 23 values matches its stored SHA-256"
+
+# 14. The published part is damaged: the restore test fails on its hash, and the next backup dumps a new part.
+SCEN=split4a; printf 'X' | dd of="$WORK/bk/dest/parts/$P3.dump" bs=1 seek=100 conv=notrunc status=none
+split_restore
+check "split, damaged part: the restore test fails" rc_is 1
+check "split, damaged part: named" says "part $P3: sha256 differs from its manifest"
+SCEN=split4b; run_backup
+check "split, damaged part: the next backup exits 0" bk_rc_is 0
+check "split, damaged part: the reused part's verify fails" says "verify published part $P3: sha256 mismatch"
+check "split, damaged part: a new part is dumped" test "$(part_of "$BK_ID")" = "$BK_ID"
+check "split, damaged part: the damaged part is deleted" test ! -e "$WORK/bk/dest/parts/$P3.dump"
+split_restore
+check "split, damaged part replaced: restore passes" status_is pass
+
+# 15. A stored value whose hash is wrong reaches the part: the restore test's value check fails it.
+SCEN=split5
+lsql >/dev/null <<'SQL'
+insert into public.family_ai_capture_v3_carriers (carrier_key, byte_size) values ('bad-carrier', 5);
+insert into public.family_ai_capture_v3_carrier_chunks values ('bad-carrier', 0, repeat('0', 64), '\x0102030405');
+SQL
+run_backup
+split_restore
+check "split, a value with a wrong hash: the restore test fails" rc_is 1
+check "split, a value with a wrong hash: named" says "1 of 24 restored values differ from their stored SHA-256"
+echo "delete from public.family_ai_capture_v3_carriers where carrier_key = 'bad-carrier';" | lsql
+
+# ---- 1.2.0: the serving watch pauses the restore and resumes it (request log in the synthetic container) -----------
+docker exec "$LIVE" psql -U agent_memory -d postgres -q -c 'drop database if exists srv_log' -c 'create database srv_log' >/dev/null
+docker exec -i "$LIVE" psql -U agent_memory -d srv_log -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+create table request_log (id bigserial primary key, service text not null, request_id uuid not null default gen_random_uuid(),
+  outcome text, received_at timestamptz not null, first_token_at timestamptz, finished_at timestamptz,
+  prompt_tokens integer, completion_tokens integer, timings jsonb);
+create index on request_log (service, received_at desc);
+SQL
+# plant_answers <n> <tok/s> <seconds from now to the first finish> <seconds between finishes>: answers of 200 tokens
+# that each ran alone (1.5 s of writing, no overlap) and read 500 tokens anew.
+plant_answers() {
+  docker exec -i "$LIVE" psql -U agent_memory -d srv_log -v ON_ERROR_STOP=1 -q >/dev/null <<SQL
+insert into request_log (service, outcome, received_at, first_token_at, finished_at, prompt_tokens, completion_tokens, timings)
+select 'strata', 'ok', f - interval '3 seconds', f - interval '1.5 seconds', f, 1500, 200,
+       jsonb_build_object('predicted_n', 200, 'predicted_ms', round(200000.0 / $2), 'prompt_n', 500, 'cache_n', 1000)
+  from (select now() + make_interval(secs => $3 + g * $4) as f from generate_series(0, $1 - 1) g) x;
+SQL
+}
+wait_for() {  # wait_for <file> <text> <seconds>
+  local i
+  for ((i = 0; i < $3; i++)); do grep -qF -- "$2" "$1" 2>/dev/null && return 0; sleep 1; done
+  return 1
+}
+run_restore_bg() {  # the restore test in the background; RT_PID, OUT, RESULT
+  ( split_restore SERVING_LOG_DB=srv_log WATCH_INTERVAL_SECONDS=1 CPUS=0.25 "$@"; echo "$RC" > "$WORK/$SCEN.rc" ) &
+  RT_PID=$!; OUT="$WORK/$SCEN.out"; RESULT="$WORK/state/restore-test-latest.json"
+}
+rc_file_is() { [[ "$(cat "$WORK/$SCEN.rc" 2>/dev/null)" == "$1" ]]; }
+json_int() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], 0))' "$RESULT" "$1" 2>/dev/null; }
+
+# 16. 150 chunks of 1 MiB so the restore takes a while on 0.25 CPU; 30 fast answers in the baseline. Once pg_restore
+#     runs, slow answers arrive (the restore pauses), then fast ones (it resumes), and the test passes.
+SCEN=watch1; media_tables 1 150 1048576; run_backup
+check "watch: the backup with a 150 MiB part exits 0" bk_rc_is 0
+plant_answers 30 95 -6000 60
+run_restore_bg
+wait_for "$OUT" "pg_restore -j 2 of" 180
+plant_answers 6 20 2 3
+check "watch: slow answers pause the restore" wait_for "$OUT" "paused the restore (pause 1" 90
+plant_answers 12 95 1 2
+check "watch: faster answers resume it" wait_for "$OUT" "resumed the restore" 120
+wait "$RT_PID"
+check "watch: the test then passes" status_is pass
+check "watch: the result counts the pause" test "$(json_int pg_restore_pauses)" -ge 1
+check "watch: the result counts paused time" test "$(json_int pg_restore_paused_seconds)" -ge 1
+
+# 17. Slow answers that do not clear: the restore stays paused until the restore phase's limit, then the test stops with
+#     result aborted, the container is thawed and removed.
+SCEN=watch2
+run_restore_bg TEST_LIMIT_SECONDS=90 TEST_LIMIT_RESERVE_SECONDS=0
+wait_for "$OUT" "pg_restore -j 2 of" 180
+plant_answers 40 20 1 2
+wait "$RT_PID"
+check "watch, never clears: exits 2" rc_file_is 2
+check "watch, never clears: result aborted" status_is aborted
+check "watch, never clears: named" says "did not finish before the test's limit"
+check "watch, never clears: the frozen container was thawed to stop the restore" says "to stop the restore"
+check "watch, never clears: the container, image and mount are gone" no_leftovers
 
 # 10. The adapter purges source 6 after the dump, then its link table is dropped from live: with no live link table
 #     nothing shows the delete was its purge, so the test fails.
