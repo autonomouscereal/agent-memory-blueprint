@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# restore_test_agent_memory.sh 1.0.3 - weekly full restore test of the one verified agent_memory backup.
+# restore_test_agent_memory.sh 1.1.0 - weekly full restore test of the one verified agent_memory backup.
 #
 # The rule (2026-10-28): the live DB plus exactly one backup proven restorable. This test restores the dump named by
 # DEST_ROOT/latest_backup_id.txt into a throwaway container (the live container's image, no network, CPUS cores,
@@ -17,12 +17,22 @@
 # its 24-hour median, measured as the median of at least 4 answers of 100+ tokens over the last 20 minutes.
 # 1.0.3 (2026-11-24): the machine's own values (DEST_ROOT, STAGING_DRIVE, SERVING_UNIT) come from
 # agent-memory-backup.env beside this script, the backup job's env file, by the same rules as backup_agent_memory_pg.sh.
+# 1.1.0 (2026-12-02): agent_memory_events and agent_memory_payload_archives are compared id by id, not by count. A
+# capture adapter that writes into them (the Family AI capture, PURGE_* below) deletes its own old event and archive
+# rows whenever it delivers a source again, so live can hold fewer of the dumped ids than the dump. An id the dump has
+# and live no longer has passes only when the adapter owned it (in the dump: an event of PURGE_EVENT_TYPE and
+# PURGE_SOURCE named by PURGE_LINKS_TABLE, or an archive of such an event) and live has no link to that event any more,
+# which is what the adapter's purge leaves; any other deleted id fails. An id live has at or under the restored maximum
+# that the dump lacks fails, unless live created it within IN_FLIGHT_SECONDS before the dump started (its transaction
+# was still open when pg_dump took its snapshot). The manifest counts are read a few seconds before pg_dump starts, so a
+# restore under them passes only when the adapter's receipts in the dump (PURGE_RECEIPTS_TABLE, receipt.purged) record
+# at least that many purges since the backup started. The other core tables keep the exact count.
 #
 #   restore_test_agent_memory.sh plan    space math and the steps, changes nothing
 #   restore_test_agent_memory.sh run     the test (exit 0 pass, 1 fail, 2 aborted for serving, 75 lock busy)
 set -Eeuo pipefail
 
-VERSION="1.0.3"
+VERSION="1.1.0"
 
 # Same rules as load_env_file in backup_agent_memory_pg.sh: KEY=VALUE lines, the environment wins over the file.
 load_env_file() {
@@ -64,6 +74,16 @@ MEMORY="${MEMORY:-10g}"
 WATCH_FRACTION="${WATCH_FRACTION:-0.70}"
 SERVING_UNIT="${SERVING_UNIT:-}"
 CORE_TABLES="public.agent_memory_events public.agent_memory_payload_archives agent_coordination.events agent_coordination.messages"
+# Core tables compared id by id (1.1.0); the other core tables must match exactly.
+KEYED_TABLES="public.agent_memory_events public.agent_memory_payload_archives"
+# The capture adapter whose own deletes are expected: its link table (source_key, event_id, archive_id, ...), its
+# receipts (created_at, receipt jsonb with purged.events / purged.archives), and the event_type and source it writes.
+PURGE_LINKS_TABLE="${PURGE_LINKS_TABLE:-public.family_ai_capture_v3_native_links}"
+PURGE_RECEIPTS_TABLE="${PURGE_RECEIPTS_TABLE:-public.family_ai_capture_v3_receipts}"
+PURGE_EVENT_TYPE="${PURGE_EVENT_TYPE:-family_ai_source_capture}"
+PURGE_SOURCE="${PURGE_SOURCE:-family_ai_own_install_scoped_adapter}"
+# A row live created this long before the dump started may still have been uncommitted at pg_dump's snapshot.
+IN_FLIGHT_SECONDS="${IN_FLIGHT_SECONDS:-900}"
 
 STAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
 NAME="agent-memory-restore-test-$STAMP"
@@ -77,12 +97,22 @@ log() { printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 die() { log "ERROR: $*"; FAIL_REASON="$*"; exit 1; }
 FAIL_REASON=""
 
+# Extra arguments go to psql: values reach the SQL as psql variables (-v name=value, used as :'name'), which psql
+# quotes, so no setting is pasted into a statement.
 live_sql() {
-  docker exec -i "$LIVE_CONTAINER" sh -c 'psql -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" -At -F "|" -v ON_ERROR_STOP=1 -q' |
+  docker exec -i "$LIVE_CONTAINER" sh -c 'psql -U "${POSTGRES_USER:-agent_memory}" -d "${POSTGRES_DB:-agent_memory}" -At -F "|" -v ON_ERROR_STOP=1 -q "$@"' psql "$@" |
     tr -d '\r'
 }
 test_sql() {
-  docker exec -i "$NAME" psql -U postgres -d agent_memory -At -F "|" -v ON_ERROR_STOP=1 -q | tr -d '\r'
+  docker exec -i "$NAME" psql -U postgres -d agent_memory -At -F "|" -v ON_ERROR_STOP=1 -q "$@" | tr -d '\r'
+}
+quote_table() { printf '%s' "$1" | awk -F. '{ printf "\"%s\".\"%s\"", $1, $2 }'; }
+check_settings() {
+  local t
+  for t in $KEYED_TABLES "$PURGE_LINKS_TABLE" "$PURGE_RECEIPTS_TABLE"; do
+    [[ "$t" =~ ^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$ ]] || die "not a schema.table name: $t"
+  done
+  [[ "$IN_FLIGHT_SECONDS" =~ ^[0-9]+$ ]] || die "IN_FLIGHT_SECONDS is not a whole number of seconds: $IN_FLIGHT_SECONDS"
 }
 available_kb_of() { df -Pk "$1" | awk 'NR > 1 { v = $4 } END { print v }'; }
 
@@ -166,14 +196,21 @@ run_locked() {
   image_id="$(docker inspect -f '{{.Image}}' "$LIVE_CONTAINER")"
   pg_uid="$(docker exec "$LIVE_CONTAINER" id -u postgres)"
   ls "$DEST_ROOT" >/dev/null 2>&1 || die "destination not readable: $DEST_ROOT"
+  check_settings
   space_math
   (( AFTER_KB >= NIGHTLY_NEED_KB )) || die "the staging drive $STAGING_DRIVE would keep $((AFTER_KB / 1048576)) GiB free, under the nightly's $((NIGHTLY_NEED_KB / 1048576)) GiB; not starting"
   [[ ! -e "$IMAGE_FILE" ]] || die "an earlier image is still present: $IMAGE_FILE (delete it after checking no test runs)"
   mountpoint -q "$MOUNT_DIR" && die "$MOUNT_DIR is already mounted"
 
-  local manifest_size manifest_sha
+  local manifest_size manifest_sha id_ts
   manifest_size="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size_bytes"])' "$MANIFEST")"
   manifest_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$MANIFEST")"
+  # When the backup started (its id, taken before the manifest counts) and when pg_dump started (the manifest, taken
+  # after them); an older manifest without started_at_utc gets no in-flight allowance.
+  id_ts="${LATEST_ID#agent_memory_}"
+  BACKUP_STARTED="${id_ts:0:4}-${id_ts:4:2}-${id_ts:6:2}T${id_ts:9:2}:${id_ts:11:2}:${id_ts:13:2}Z"
+  DUMP_STARTED="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("started_at_utc") or "")' "$MANIFEST")"
+  [[ "$DUMP_STARTED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || DUMP_STARTED=""
   [[ "$DUMP_BYTES" == "$manifest_size" ]] || die "dump size $DUMP_BYTES differs from the manifest $manifest_size"
   log "hashing $DUMP"
   [[ "$(sha256sum "$DUMP" | awk '{print $1}')" == "$manifest_sha" ]] || die "dump sha256 differs from the manifest"
@@ -278,8 +315,45 @@ run_locked() {
       echo "select count(*), '', 'none', '' from $q;" | test_sql | sed "s#^#$table|#" >> "$WORK_TMP/restored.txt"
     fi
   done < "$WORK_TMP/tables.txt"
+  # 1.1.0: each keyed table's ids in the restore, the rows the capture adapter owned there (its events, and the archives
+  # of those events, as its purge deletes them), and the purges its receipts in the dump record since the backup started.
+  : > "$WORK_TMP/keyed.txt"   # n|table|key|max|insert-time column of each keyed table restored with an integer key
+  local n=0 kt t_line kkey kkind kmax kts
+  for kt in $KEYED_TABLES; do
+    t_line="$(awk -F'|' -v t="$kt" '$1 == t { print; exit }' "$WORK_TMP/restored.txt")"
+    IFS='|' read -r _ _ kkey kkind kmax <<< "$t_line"
+    [[ "$kkind" == "int" ]] || continue
+    kts="$(awk -F'|' -v t="$kt" '$1 == t { print $3; exit }' "$WORK_TMP/tables.txt")"
+    n=$((n + 1))
+    printf '%s|%s|%s|%s|%s\n' "$n" "$kt" "$kkey" "$kmax" "$kts" >> "$WORK_TMP/keyed.txt"
+    echo "copy (select \"$kkey\" from $(quote_table "$kt") order by 1) to stdout;" | test_sql > "$WORK_TMP/restored.ids.$n"
+  done
+  : > "$WORK_TMP/owned.txt"   # E|event id|event id, or A|archive id|its event id
+  if awk -F'|' -v t="$PURGE_LINKS_TABLE" '$1 == t { f = 1 } END { exit !f }' "$WORK_TMP/restored.txt"; then
+    test_sql -v purge_type="$PURGE_EVENT_TYPE" -v purge_source="$PURGE_SOURCE" > "$WORK_TMP/owned.txt" <<SQL
+copy (select 'E', e.id, e.id from public.agent_memory_events e
+       where e.event_type = :'purge_type' and e.source = :'purge_source'
+         and exists (select 1 from $(quote_table "$PURGE_LINKS_TABLE") l where l.event_id = e.id)
+      union all
+      select 'A', a.id, a.event_id from public.agent_memory_payload_archives a
+        join public.agent_memory_events e on e.id = a.event_id
+       where e.event_type = :'purge_type' and e.source = :'purge_source'
+         and exists (select 1 from $(quote_table "$PURGE_LINKS_TABLE") l where l.event_id = e.id)) to stdout with (delimiter '|');
+SQL
+  fi
+  echo "0|0" > "$WORK_TMP/purged.txt"   # events|archives
+  if awk -F'|' -v t="$PURGE_RECEIPTS_TABLE" '$1 == t { f = 1 } END { exit !f }' "$WORK_TMP/restored.txt"; then
+    test_sql -v since="$BACKUP_STARTED" > "$WORK_TMP/purged.txt" <<SQL
+select coalesce(sum(case when jsonb_typeof(receipt->'purged'->'events') = 'number' then (receipt->'purged'->>'events')::bigint end), 0),
+       coalesce(sum(case when jsonb_typeof(receipt->'purged'->'archives') = 'number' then (receipt->'purged'->>'archives')::bigint end), 0)
+  from $(quote_table "$PURGE_RECEIPTS_TABLE") where created_at >= :'since'::timestamptz;
+SQL
+  fi
+
   # The same counts on the live DB in one read-only snapshot, with the same bounds. A table dropped from live since the
-  # dump is skipped (reported with live_rows null).
+  # dump is skipped (reported with live_rows null). 1.1.0: in the same snapshot, each keyed table's ids up to the
+  # restored maximum, those of them live created within IN_FLIGHT_SECONDS before the dump started, and the event ids
+  # the capture adapter's links still name. Lines that start with @ go to their own files.
   echo "select n.nspname||'.'||c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace
         where c.relkind in ('r','p') and n.nspname not in ('pg_catalog','information_schema','pg_toast');" |
     live_sql > "$WORK_TMP/live_tables.txt"
@@ -298,15 +372,34 @@ run_locked() {
         echo "select '$table', count(*) from $q;"
       fi
     done < "$WORK_TMP/restored.txt"
+    while IFS='|' read -r n kt kkey kmax kts; do
+      grep -qxF "$kt" "$WORK_TMP/live_tables.txt" || continue
+      local q; q="$(quote_table "$kt")"
+      echo "copy (select '@ids.$n', \"$kkey\" from $q where \"$kkey\" <= $kmax order by 2) to stdout with (delimiter '|');"
+      if [[ -n "$DUMP_STARTED" && -n "$kts" ]]; then
+        echo "copy (select '@recent.$n', \"$kkey\" from $q where \"$kkey\" <= $kmax and \"$kts\" >= :'dump_started'::timestamptz - make_interval(secs => :in_flight) order by 2) to stdout with (delimiter '|');"
+      fi
+    done < "$WORK_TMP/keyed.txt"
+    if grep -qxF "$PURGE_LINKS_TABLE" "$WORK_TMP/live_tables.txt"; then
+      echo "copy (select '@links', event_id from $(quote_table "$PURGE_LINKS_TABLE")) to stdout with (delimiter '|');"
+    fi
     echo "commit;"
-  } | live_sql > "$WORK_TMP/live.txt"
+  } | live_sql -v dump_started="$DUMP_STARTED" -v in_flight="$IN_FLIGHT_SECONDS" > "$WORK_TMP/live.all"
+  # An empty live@links means a link table with no rows; no file means live has no link table, so no delete is the
+  # adapter's.
+  if grep -qxF "$PURGE_LINKS_TABLE" "$WORK_TMP/live_tables.txt"; then : > "$WORK_TMP/live@links"; fi
+  awk -F'|' -v d="$WORK_TMP" 'substr($1, 1, 1) == "@" { print $2 > (d "/live" $1); next } { print }' "$WORK_TMP/live.all" \
+    > "$WORK_TMP/live.txt"
+  rm -f -- "$WORK_TMP/live.all"
 
   COUNTS_FILE="$WORK_TMP/counts.json"
-  local verdict
-  verdict="$(python3 - "$WORK_TMP/restored.txt" "$WORK_TMP/live.txt" "$MANIFEST" "$COUNTS_FILE" "$CORE_TABLES" <<'PY'
-import json, sys
-restored_path, live_path, manifest_path, out_path, core = sys.argv[1:6]
+  local verdict_line verdict summary
+  verdict_line="$(python3 - "$WORK_TMP/restored.txt" "$WORK_TMP/live.txt" "$MANIFEST" "$COUNTS_FILE" "$CORE_TABLES" \
+    "$WORK_TMP" "$IN_FLIGHT_SECONDS" "$DUMP_STARTED" "$BACKUP_STARTED" <<'PY'
+import json, os, sys
+restored_path, live_path, manifest_path, out_path, core, work, in_flight, dump_started, backup_started = sys.argv[1:10]
 core = core.split()
+EVENTS, ARCHIVES = "public.agent_memory_events", "public.agent_memory_payload_archives"
 m = json.load(open(manifest_path))
 restored, live = {}, {}
 for line in open(restored_path):
@@ -317,34 +410,127 @@ for line in open(live_path):
     parts = line.rstrip("\n").split("|")
     if len(parts) == 2 and parts[1].isdigit():
         live[parts[0]] = int(parts[1])
+keyed = {}
+for line in open(os.path.join(work, "keyed.txt")):
+    n, t = line.rstrip("\n").split("|")[:2]
+    keyed[t] = n
+
+def ids(path):
+    """Ascending integer ids, one per line; a missing file (a query that returned no rows) is an empty list."""
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    yield int(line)
+
+def only_in(dump, live_ids):
+    """Merge two ascending id streams: ("dump", id) for an id only the dump has, ("live", id) for one only live has."""
+    dump, live_ids = iter(dump), iter(live_ids)
+    x, y = next(dump, None), next(live_ids, None)
+    while x is not None or y is not None:
+        if y is None or (x is not None and x < y):
+            yield "dump", x
+            x = next(dump, None)
+        elif x is None or y < x:
+            yield "live", y
+            y = next(live_ids, None)
+        else:
+            x, y = next(dump, None), next(live_ids, None)
+
+owned_events, owned_archives = set(), {}
+for line in open(os.path.join(work, "owned.txt")):
+    kind, row_id, event_id = line.rstrip("\n").split("|")
+    if kind == "E":
+        owned_events.add(int(row_id))
+    else:
+        owned_archives[int(row_id)] = int(event_id)
+links_known = os.path.exists(os.path.join(work, "live@links"))
+linked = set(ids(os.path.join(work, "live@links")))
+purged_ev, purged_ar = (int(v) for v in open(os.path.join(work, "purged.txt")).read().strip().split("|"))
+
 tables, problems, notes = {}, [], []
 for t, r in sorted(restored.items()):
     entry = dict(r, live_rows=live.get(t))
     entry["match"] = entry["live_rows"] == r["rows"]
     tables[t] = entry
+    if t in keyed and entry["live_rows"] is not None:
+        n = keyed[t]
+        recent = set(ids(os.path.join(work, f"live@recent.{n}")))
+        found = {"deleted_by_capture": 0, "deleted_other": 0, "missing_from_dump": 0, "in_flight_at_dump": 0}
+        examples = {"deleted_other": [], "missing_from_dump": []}
+        for side, i in only_in(ids(os.path.join(work, f"restored.ids.{n}")), ids(os.path.join(work, f"live@ids.{n}"))):
+            if side == "dump":
+                owner = (i if i in owned_events else None) if t == EVENTS else owned_archives.get(i) if t == ARCHIVES else None
+                kind = "deleted_by_capture" if links_known and owner is not None and owner not in linked else "deleted_other"
+            else:
+                kind = "in_flight_at_dump" if i in recent else "missing_from_dump"
+            found[kind] += 1
+            if kind in examples and len(examples[kind]) < 10:
+                examples[kind].append(i)
+        # The id lists must hold exactly the counted rows, so a list cut short cannot pass.
+        listed = (sum(1 for _ in ids(os.path.join(work, f"restored.ids.{n}"))),
+                  sum(1 for _ in ids(os.path.join(work, f"live@ids.{n}"))))
+        entry.update(found, basis=f"{r['key']} by {r['key']}, up to the restored max")
+        entry["ok"] = not (found["deleted_other"] or found["missing_from_dump"]) and listed == (r["rows"], entry["live_rows"])
+        if found["deleted_other"]:
+            problems.append(f"{t}: {found['deleted_other']} rows of the dump are gone from live and were not removed by "
+                            f"the capture adapter's purge (ids {examples['deleted_other']})")
+        if found["missing_from_dump"]:
+            problems.append(f"{t}: live has {found['missing_from_dump']} rows at or under the restored max that the dump "
+                            f"lacks (ids {examples['missing_from_dump']})")
+        if listed != (r["rows"], entry["live_rows"]):
+            problems.append(f"{t}: the id lists hold {listed[0]} restored and {listed[1]} live rows, the counts "
+                            f"{r['rows']} and {entry['live_rows']}")
+        if found["deleted_by_capture"]:
+            notes.append(f"{t}: {found['deleted_by_capture']} rows deleted from live since the dump by the capture "
+                         f"adapter's purge (in the dump it owned them; live has no link to them)")
+        if found["in_flight_at_dump"]:
+            notes.append(f"{t}: {found['in_flight_at_dump']} rows live created within {in_flight} s before the dump "
+                         f"started ({dump_started}), uncommitted at its snapshot")
+        continue
     if not entry["match"]:
         (problems if t in core else notes).append(f"{t}: restored {r['rows']} live {entry['live_rows']} ({entry['basis']})")
 for t in core:
     if t not in restored:
         problems.append(f"{t}: missing from the restore")
-ev = restored.get("public.agent_memory_events", {}).get("rows", -1)
-ar = restored.get("public.agent_memory_payload_archives", {}).get("rows", -1)
-if ev < m["event_count"]: problems.append(f"events {ev} < manifest {m['event_count']}")
-if ar < m["payload_archive_count"]: problems.append(f"payload archives {ar} < manifest {m['payload_archive_count']}")
+ev = restored.get(EVENTS, {}).get("rows", -1)
+ar = restored.get(ARCHIVES, {}).get("rows", -1)
+# The manifest counts are read seconds before pg_dump starts; the adapter's purges in between are in its receipts.
+for label, have, want, purged in (("events", ev, m["event_count"], purged_ev),
+                                  ("payload archives", ar, m["payload_archive_count"], purged_ar)):
+    if have >= want:
+        continue
+    if want - have <= purged:
+        notes.append(f"{label} {have} < manifest {want}: the capture adapter's receipts in the dump record {purged} "
+                     f"purged since the backup started ({backup_started})")
+    else:
+        problems.append(f"{label} {have} < manifest {want}"
+                        + (f" (the capture adapter's receipts record only {purged} purged since the backup started)" if purged else ""))
 out = {"tables": tables, "table_count": len(tables), "manifest_event_count": m["event_count"],
        "manifest_payload_archive_count": m["payload_archive_count"], "restored_event_count": ev,
-       "restored_payload_archive_count": ar, "problems": problems, "notes": notes}
+       "restored_payload_archive_count": ar, "keyed_tables": sorted(keyed), "in_flight_seconds": int(in_flight),
+       "dump_started_utc": dump_started or None, "backup_started_utc": backup_started,
+       "capture_purged_since_backup_start": {"events": purged_ev, "archives": purged_ar},
+       "problems": problems, "notes": notes}
 json.dump(out, open(out_path, "w"), indent=2)
-print("pass" if not problems else "fail")
+parts = []
+for t, label in ((EVENTS, "events"), (ARCHIVES, "payload archives")):
+    e = tables.get(t, {})
+    if "deleted_by_capture" in e:
+        parts.append(f"{label} id by id, {e['deleted_by_capture']} deleted since by capture, {e['in_flight_at_dump']} in flight")
+summary = "; ".join(parts) if not problems else problems[0] + (f" (and {len(problems) - 1} more)" if len(problems) > 1 else "")
+print(("pass" if not problems else "fail") + "\t" + summary)
 PY
 )"
+  verdict="${verdict_line%%$'\t'*}"
+  summary="${verdict_line#*$'\t'}"
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("tables=%d events=%d (manifest %d) archives=%d (manifest %d)" % (d["table_count"], d["restored_event_count"], d["manifest_event_count"], d["restored_payload_archive_count"], d["manifest_payload_archive_count"])); [print("  problem:", p) for p in d["problems"]]; [print("  note:", n) for n in d["notes"]]' "$COUNTS_FILE"
   RESULT_WRITTEN=1
   if [[ "$verdict" == "pass" ]]; then
-    write_result pass "full restore of $LATEST_ID; every core table matches the live DB exactly"
+    write_result pass "full restore of $LATEST_ID; every core table matches the live DB ($summary)"
     return 0
   fi
-  write_result fail "row counts differ on core tables"
+  write_result fail "row counts differ on core tables: $summary"
   return 1
 }
 
@@ -353,6 +539,7 @@ case "${1:-}" in
     space_math
     (( AFTER_KB >= NIGHTLY_NEED_KB )) && log "plan: space ok" || log "plan: would refuse (the nightly's staging would not fit)"
     log "plan: would hash $DUMP, restore it into a throwaway container on a ${IMAGE_GIB} GiB ext4 image at $IMAGE_FILE, count every table, compare with live, delete the image"
+    log "plan: $KEYED_TABLES compared id by id; deletes allowed only by the purge of $PURGE_LINKS_TABLE ($PURGE_EVENT_TYPE / $PURGE_SOURCE); in-flight window ${IN_FLIGHT_SECONDS}s"
     ;;
   run)
     mkdir -p "$STATE_DIR"
@@ -362,5 +549,5 @@ case "${1:-}" in
     exit "$rc"
     ;;
   run-locked) run_locked ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,32p' "$0"; exit 2 ;;
 esac

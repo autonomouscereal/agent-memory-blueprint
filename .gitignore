@@ -51,6 +51,7 @@
 !skills/agent-memory-backup/scripts/tests/
 !skills/agent-memory-backup/scripts/tests/test_backup_agent_memory_pg.sh
 !skills/agent-memory-backup/scripts/tests/test_backup_pg_db.sh
+!skills/agent-memory-backup/scripts/tests/test_restore_test_agent_memory.sh
 
 # Belt and braces: never these, even if someone adds an allow rule above.
 .env

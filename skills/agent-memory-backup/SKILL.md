@@ -17,7 +17,7 @@ and none is stored. No ORM, SQLAlchemy, Pydantic, SQLite or Chroma.
 | `backup_pg_db.sh` | The smaller databases in the same container: snapshot dump, restore test, local + NAS copies, daily/weekly rotation |
 | `run_remote_backup.py` | Runs the deployed script on the database host over SSH from a workstation |
 | `agent-memory-backup.env.example`, `pg-db-backup.env.example` | Templates for the two env files that hold a machine's own values |
-| `tests/` | Both suites (Linux; temp dirs and fake `docker`/`rsync`/`df`/`crontab`; no real path is touched) |
+| `tests/` | The backup suites (Linux; temp dirs and fake `docker`/`rsync`/`df`/`crontab`; no real path is touched) and the restore test's suite (real docker on a synthetic database) |
 
 ## Install
 
@@ -303,9 +303,31 @@ statements fail with `could not resize shared memory segment ... No space left o
 (the live image, no network, 2 CPUs, `--cpu-shares 128`, 10 GiB memory) and proves it: the dump's SHA-256 against its
 manifest, `pg_restore -j 2 --exit-on-error`, an exact `count(*)` of every restored table, and the same counts on the
 live DB in one read-only snapshot, each table bounded by its restored maximum key (an integer primary key or `id`,
-else `created_at` / `occurred_at` / `inserted_at`). The core tables (`agent_memory_events`,
-`agent_memory_payload_archives`, `agent_coordination.events`, `agent_coordination.messages`) must match exactly and
-hold at least the manifest counts.
+else `created_at` / `occurred_at` / `inserted_at`). `agent_coordination.events` and `agent_coordination.messages` must
+match exactly.
+
+Since 1.1.0 `agent_memory_events` and `agent_memory_payload_archives` are compared id by id, because a capture adapter
+that writes into them (the Family AI capture) deletes its own old rows whenever it delivers a source again or
+withdraws it. In the same read-only snapshot the test lists live's ids up to the restored maximum and compares them
+with the restored ids:
+
+- An id the dump has and live no longer has passes only when the adapter's purge removed it: in the dump it is an
+  event of `PURGE_EVENT_TYPE` and `PURGE_SOURCE` that `PURGE_LINKS_TABLE` names (or an archive of such an event), and
+  no live link names that event any more. Any other deleted id fails the test.
+- An id live has at or under the restored maximum that the dump lacks fails the test, unless live created it within
+  `IN_FLIGHT_SECONDS` (900) before the dump started (the manifest's `started_at_utc`): its transaction was still open
+  when pg_dump took its snapshot.
+- The id lists must hold exactly the counted rows on both sides.
+- Both tables must hold at least the manifest counts, which the nightly reads a few seconds before pg_dump starts. A
+  restore under them passes only when the adapter's receipts in the dump (`PURGE_RECEIPTS_TABLE`, `receipt.purged`,
+  created since the backup started) record at least that many purged rows.
+
+The deleted and in-flight rows are listed as notes and counted in the result's `tables` entries
+(`deleted_by_capture`, `deleted_other`, `missing_from_dump`, `in_flight_at_dump`). The defaults name the Family AI
+capture tables (`public.family_ai_capture_v3_native_links`, `public.family_ai_capture_v3_receipts`,
+`family_ai_source_capture`, `family_ai_own_install_scoped_adapter`); without those tables every deleted id fails.
+`tests/test_restore_test_agent_memory.sh` proves the comparison on a small synthetic database on the database host
+(it needs docker and `sudo -n` for the loop mount; nothing real is touched).
 
 - Disk: an ext4 image on `STAGING_DRIVE` (live DB size + 8 GiB), loop-mounted with direct I/O at
   `/mnt/agent-memory-restore-test`, deleted at the end even on failure. An image is needed when the staging drive is
@@ -364,7 +386,9 @@ The pool gate, window, free-space and env-file helpers are copied between the tw
 The scripts in this folder are the source of the installed copies; keep them identical.
 
 1. Run both suites on the host (Linux), from this folder:
-   `bash scripts/tests/test_backup_agent_memory_pg.sh` and `bash scripts/tests/test_backup_pg_db.sh`.
+   `bash scripts/tests/test_backup_agent_memory_pg.sh` and `bash scripts/tests/test_backup_pg_db.sh`. After a change to
+   the restore test, also `bash scripts/tests/test_restore_test_agent_memory.sh` (docker and `sudo -n`; it runs the
+   script as a renamed copy with its own lock, so process checks for the weekly test do not see it).
 2. Back up each installed file as `bin/<name>.bak-<old version>-<stamp>`.
 3. Copy the new files into `bin/` while no run holds the lock (outside the copy window), then run `dry-run` (with
    `DRY_RUN_HASH=0` by day) and `status`.
