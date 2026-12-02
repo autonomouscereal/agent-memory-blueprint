@@ -360,10 +360,19 @@ capture tables (`public.family_ai_capture_v3_native_links`, `public.family_ai_ca
 - Disk: an ext4 image on `STAGING_DRIVE` (live DB size + 8 GiB), loop-mounted with direct I/O at
   `/mnt/agent-memory-restore-test`, deleted at the end even on failure. An image is needed when the staging drive is
   exFAT, which cannot hold a Postgres data directory. The loop mount needs passwordless `sudo -n`.
-- Space: it refuses to start unless the staging drive keeps the nightly's need (dump + 15 % + 60 GiB) free after the
-  image exists, so a leaked image cannot fail the nightly's preflight. Since 1.2.0 a split backup's part counts in
-  that need only when the live table's fingerprint already differs from the part's (the next nightly then dumps a
-  new part); `plan` says which.
+- Space (1.3.0): the image and the next nightly's need are counted one after the other, not added. The test starts
+  when the staging drive has room for the larger of its image plus `LOCAL_MIN_FREE_KB` (during the test) and the
+  nightly's need (dump + 15 % + `LOCAL_MIN_FREE_KB`, after the image is deleted). A split backup's part counts in the
+  nightly's need only when the live table's fingerprint already differs from the part's; `plan` says which. Until
+  1.2.0 the test required both together, so that a leaked image could not fail the nightly.
+- Cleanup (1.3.0): the image never meets the nightly, because the test holds `backup-v2.lock` until its cleanup has
+  deleted the image and the nightly takes that lock with `flock -n`. The cleanup runs on every exit the script sees
+  (pass, fail, aborted, a signal). For SIGKILL (the cron's `timeout --kill-after`, which signals timeout's whole
+  process group) a guardian started with `setsid` waits for the run to end and, when the run's marker
+  (`state/restore-test-active.txt`) is still there, removes the container, mount, loop devices and image and records a
+  fail result. After a machine crash the next test removes what the marker names before its space math, and until
+  then the nightly's own preflight refuses for lack of room (exit 1, previous backup kept, alert); the suite proves
+  that on a small filesystem.
 - Two-part backups (1.2.0, see "Split part (3.5.0)"): the part named by the manifest is hashed against its own
   manifest, restored with `pg_restore --data-only` after the main dump, and the restored table must match the part's
   manifest (rows and fingerprint) and, with `SPLIT_PAYLOAD_SHA_COLUMNS` ("payload chunk_sha256"), every value must

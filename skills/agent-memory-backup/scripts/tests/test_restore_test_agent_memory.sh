@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for restore_test_agent_memory.sh 1.1.0-1.2.0 and backup_agent_memory_pg.sh 3.5.0's split backup, on a small
+# Tests for restore_test_agent_memory.sh 1.1.0-1.3.0 and backup_agent_memory_pg.sh 3.5.0's split backup, on a small
 # synthetic agent_memory on the database host.
 # 1.1.0: agent_memory_events and agent_memory_payload_archives id by id, the capture adapter's own purges allowed and
 # nothing else, rows in flight at the dump's snapshot, the manifest counts against the adapter's receipts, and the exact
@@ -7,7 +7,8 @@
 # 3.5.0 / 1.2.0: two-part backups made by the real backup script (SPLIT_TABLE: a new part, an unchanged part reused, a
 # changed part, a corrupted part replaced, a value whose stored hash is wrong), restored and checked (11-15), and the
 # serving watch that pauses the restore while the served model is slow and resumes it when that clears, on a request
-# log in the synthetic container (16-17).
+# log in the synthetic container (16-17). 1.3.0: the guardian after a SIGKILL, the space rule (image and nightly one after
+# the other), an earlier run's marker, and the nightly refusing safely with a leftover image on a small drive (18-21).
 # Unlike the other two suites this one runs the real tools: docker (a synthetic "live" Postgres with no network and its
 # data on tmpfs, from TEST_PG_IMAGE or the image of the container named by TEST_IMAGE_FROM), sudo -n for the restore
 # test's loop mount, mkfs.ext4 and python3. Both scripts run as renamed copies with every path in a temp dir: their own
@@ -35,6 +36,8 @@ cleanup() {
   [[ -n "${KEEP_LOGS:-}" ]] && mkdir -p "$KEEP_LOGS" && cp "$WORK"/*.out "$KEEP_LOGS"/ 2>/dev/null
   mountpoint -q "$WORK/mnt" && sudo -n umount "$WORK/mnt"
   for c in $(losetup -j "$WORK/staging/agent-memory-restore-test.ext4" 2>/dev/null | cut -d: -f1); do sudo -n losetup -d "$c"; done
+  mountpoint -q "$WORK/lexar" 2>/dev/null && sudo -n umount "$WORK/lexar"
+  for c in $(losetup -j "$WORK/lexar.img" 2>/dev/null | cut -d: -f1); do sudo -n losetup -d "$c"; done
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
@@ -458,6 +461,82 @@ check "watch, never clears: result aborted" status_is aborted
 check "watch, never clears: named" says "did not finish before the test's limit"
 check "watch, never clears: the frozen container was thawed to stop the restore" says "to stop the restore"
 check "watch, never clears: the container, image and mount are gone" no_leftovers
+
+# ---- 1.3.0: the image and the next nightly one after the other; cleanup on every way a run can end -----------------
+# 18. SIGKILL mid-restore (what the cron's timeout --kill-after does to the whole run): the guardian, outside the
+#     run's process group, removes the container, mount, loop device and image and records a fail result.
+SCEN=killed
+run_restore_bg
+wait_for "$OUT" "pg_restore -j 2 of" 180
+for p in $(pgrep -f "$WORK/bin/rt_under_test.sh run"); do kill -KILL "$p" 2>/dev/null; done
+wait "$RT_PID"
+check "killed run: the guardian finishes" wait_for "$OUT" "guard: done" 90
+check "killed run: the guardian removed the container" says "guard: removed container"
+check "killed run: the guardian deleted the image" says "guard: deleted image"
+check "killed run: nothing is left" no_leftovers
+check "killed run: the run marker is gone" test ! -e "$WORK/state/restore-test-active.txt"
+check "killed run: a fail result says it was killed" bash -c "grep -q 'was killed before it finished' '$WORK/state/restore-test-latest.json'"
+
+# 19. The space rule, with df answering a chosen free space for the staging drive (image 2 GiB, floor 10 GiB): one
+#     KiB over image + floor is enough although image + nightly need is not (1.2.0's sum refused that); one MiB under
+#     image + floor refuses, before anything is created.
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/df" <<EOF
+#!/usr/bin/env bash
+if [[ "\${@: -1}" == "$WORK/staging" && -n "\${FAKE_FREE_KB:-}" ]]; then
+  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "fake 999999999 1 \$FAKE_FREE_KB 1% $WORK/staging"
+else exec /usr/bin/df "\$@"; fi
+EOF
+chmod +x "$WORK/fakebin/df"
+FLOOR_KB=10485760; DURING_KB=$(( 2 * 1048576 + FLOOR_KB ))
+SCEN=space_ok; split_restore PATH="$WORK/fakebin:$PATH" FAKE_FREE_KB=$(( DURING_KB + 1 )) LOCAL_MIN_FREE_KB=$FLOOR_KB
+check "space, one KiB over image + floor: the test runs and passes" status_is pass
+check "space, one KiB over image + floor: the rule says it fits" says "space: needs 12 GiB free: the larger of image + floor (12 GiB, during the test)"
+SCEN=space_short; split_restore PATH="$WORK/fakebin:$PATH" FAKE_FREE_KB=$(( DURING_KB - 1024 )) LOCAL_MIN_FREE_KB=$FLOOR_KB
+check "space, under image + floor: exits 1" rc_is 1
+check "space, under image + floor: named" says "the test needs 12 GiB (image + floor 12 GiB now"
+check "space, under image + floor: no guardian, image or mount was made" bash -c "! grep -q 'guardian started' '$OUT'"
+
+# 20. A marker left by a run that never cleaned up (a machine crash: no guardian either), naming an image: the next
+#     run removes it first and then runs.
+SCEN=stale
+printf 'agent-memory-restore-test-19990101T000000Z\n%s\n%s\n1\n' "$WORK/staging/agent-memory-restore-test.ext4" "$WORK/mnt" \
+  > "$WORK/state/restore-test-active.txt"
+head -c 1048576 /dev/zero > "$WORK/staging/agent-memory-restore-test.ext4"
+split_restore
+check "stale marker: the earlier run's leftovers are removed first" says "an earlier run (agent-memory-restore-test-19990101T000000Z) left its marker"
+check "stale marker: its image was deleted" says "deleted image $WORK/staging/agent-memory-restore-test.ext4"
+check "stale marker: the test then passes" status_is pass
+check "stale marker: no marker is left" test ! -e "$WORK/state/restore-test-active.txt"
+
+# 21. The nightly with a restore image left on its drive (a 3 GiB filesystem standing in for the Lexar): it refuses
+#     at its own space check, keeps the published backup (which still verifies) and raises an alert; with the image
+#     gone it runs again.
+SCEN=leftover
+truncate -s 3G "$WORK/lexar.img" && mkfs.ext4 -q -F "$WORK/lexar.img"
+LEX_DEV="$(sudo -n losetup --find --show "$WORK/lexar.img")"
+mkdir -p "$WORK/lexar" && sudo -n mount "$LEX_DEV" "$WORK/lexar" && sudo -n chown "$(id -u):$(id -g)" "$WORK/lexar"
+lex_env=(MOUNTPOINT="$WORK/lexar" DEST_ROOT="$WORK/lexar/dest" LOCAL_STAGING="$WORK/lexar/staging" STATE_DIR="$WORK/lexar-state"
+         FREE_CHECK_PATHS="$WORK/lexar" MIN_SYSTEM_FREE_KB=102400)
+lex_pointer() { tr -d '\n' < "$WORK/lexar/dest/latest_backup_id.txt" 2>/dev/null; }
+run_backup "${lex_env[@]}" LOCAL_MIN_FREE_KB=1048576
+L1="$(lex_pointer)"
+check "leftover: the first backup on the small drive publishes" bash -c "[[ '$BK_RC' == 0 && -n '$L1' ]]"
+FLOOR_LEX=$(( $(df -Pk "$WORK/lexar" | awk 'NR == 2 { print $4 }') - 307200 ))
+fallocate -l 600M "$WORK/lexar/agent-memory-restore-test.ext4"
+run_backup "${lex_env[@]}" LOCAL_MIN_FREE_KB=$FLOOR_LEX
+check "leftover: the nightly exits 1" bk_rc_is 1
+check "leftover: it refuses at its own space check" says "local staging would drop below LOCAL_MIN_FREE_KB"
+check "leftover: it dumped nothing" bash -c "! grep -q 'creating local custom-format' '$OUT'"
+check "leftover: the published backup is kept" test "$(lex_pointer)" = "$L1"
+check "leftover: an alert says the previous backup was kept" bash -c "grep -q 'the previously published backup was kept' '$WORK/lexar-state/alert.json'"
+env AGENT_MEMORY_BACKUP_ENV="$WORK/empty.env" CONTAINER_NAME="$LIVE" DEST_LOCAL=1 "${lex_env[@]}" "${SPLIT_ENV[@]}" \
+  LOG_DIR="$WORK/bk/logs" LOCK_FILE="$WORK/bk/backup.lock" "$WORK/bin/bk_under_test.sh" verify > "$WORK/leftover-verify.out" 2>&1
+check "leftover: the kept backup and its part still verify" test "$?" = 0
+rm -f "$WORK/lexar/agent-memory-restore-test.ext4"
+SCEN=leftover2; run_backup "${lex_env[@]}" LOCAL_MIN_FREE_KB=$FLOOR_LEX
+check "leftover removed: the nightly runs again" bash -c "[[ '$BK_RC' == 0 && '$(lex_pointer)' != '$L1' ]]"
+sudo -n umount "$WORK/lexar" && sudo -n losetup -d "$LEX_DEV" && rm -f "$WORK/lexar.img"
 
 # 10. The adapter purges source 6 after the dump, then its link table is dropped from live: with no live link table
 #     nothing shows the delete was its purge, so the test fails.

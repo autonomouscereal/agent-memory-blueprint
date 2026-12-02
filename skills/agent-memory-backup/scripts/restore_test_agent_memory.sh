@@ -40,12 +40,20 @@
 # before the test started. Over 11-24..12-02, answers that ran alone were under 35 tok/s 1.1 % of the time, and those
 # that shared the engine with others 14-51 %, whatever their context length. RESTORE_TIMEOUT_SECONDS counts only the
 # time pg_restore runs; the restore stops TEST_LIMIT_RESERVE_SECONDS before TEST_LIMIT_SECONDS (the cron's limit).
+# 1.3.0 (2026-12-02): the space rule counts the image and the next nightly's need one after the other, not together:
+# the test starts when the drive has room for its image plus LOCAL_MIN_FREE_KB now, and for the nightly's need once the
+# image is gone. That holds because the image never meets the nightly: the test holds backup-v2.lock until its cleanup
+# has deleted the image, and the nightly takes that lock with flock -n. Cleanup runs on every exit the script sees
+# (pass, fail, aborted, a signal); for the one it cannot see (SIGKILL, such as the cron's timeout --kill-after) a
+# guardian outside the cron's process group waits for the run to end and removes what a run marker shows it left. If a
+# machine crash leaves the image anyway, the nightly's own preflight refuses for lack of room and keeps the previous
+# backup, and the next test removes the marked leftovers before it starts.
 #
 #   restore_test_agent_memory.sh plan    space math and the steps, changes nothing
 #   restore_test_agent_memory.sh run     the test (exit 0 pass, 1 fail, 2 stopped while paused for serving, 75 lock busy)
 set -Eeuo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # Same rules as load_env_file in backup_agent_memory_pg.sh: KEY=VALUE lines, the environment wins over the file.
 load_env_file() {
@@ -129,6 +137,9 @@ PART_FP=""
 PART_ROWS=""
 PART_NEED_KB=0
 PART_CHANGED=""
+# 1.3.0: this run's marker (name, image, mount point, pid) while it has things to clean up; the guardian reads it.
+ACTIVE_FILE="$STATE_DIR/restore-test-active.txt"
+MARKED=0
 
 log() { printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 die() { log "ERROR: $*"; FAIL_REASON="$*"; exit 1; }
@@ -261,7 +272,12 @@ space_math() {
   STAGING_FREE_KB="$(available_kb_of "$STAGING_DRIVE")"
   [[ -e "$IMAGE_FILE" ]] && STAGING_FREE_KB=$(( STAGING_FREE_KB + $(stat -c %s "$IMAGE_FILE") / 1024 ))
   AFTER_KB=$(( STAGING_FREE_KB - IMAGE_KB ))
+  # 1.3.0: one after the other (see the header): room for the image plus the floor during the test, and for the
+  # nightly's need after the image is gone.
+  DURING_NEED_KB=$(( IMAGE_KB + LOCAL_MIN_FREE_KB ))
+  SPACE_NEED_KB=$(( DURING_NEED_KB > NIGHTLY_NEED_KB ? DURING_NEED_KB : NIGHTLY_NEED_KB ))
   log "space: staging_free=$((STAGING_FREE_KB / 1048576)) GiB image=$IMAGE_GIB GiB (live db $((LIVE_DB_BYTES / 1073741824)) GiB + $IMAGE_EXTRA_GIB) after=$((AFTER_KB / 1048576)) GiB nightly_need=$((NIGHTLY_NEED_KB / 1048576)) GiB (dump $((DUMP_BYTES / 1073741824)) GiB + ${SIZE_HEADROOM_PERCENT}% + floor $((LOCAL_MIN_FREE_KB / 1048576)) GiB)"
+  log "space: needs $((SPACE_NEED_KB / 1048576)) GiB free: the larger of image + floor ($((DURING_NEED_KB / 1048576)) GiB, during the test) and the next nightly's need ($((NIGHTLY_NEED_KB / 1048576)) GiB, after the image is deleted); $([[ "$STAGING_FREE_KB" -ge "$SPACE_NEED_KB" ]] && echo "it has $(( (STAGING_FREE_KB - SPACE_NEED_KB) / 1048576 )) GiB to spare" || echo "it is $(( (SPACE_NEED_KB - STAGING_FREE_KB) / 1048576 )) GiB short")"
   [[ -z "$PART_ID" ]] ||
     log "space: part $PART_ID $((PART_BYTES / 1073741824)) GiB; live ${SPLIT_TABLE:-table} fingerprint ${live_fp:-unread} vs the part's ${PART_FP:-none}: $([[ "$PART_CHANGED" == "no" ]] && echo "unchanged, so the next nightly reuses the part" || echo "changed, so the next nightly dumps a new part (counted: $((PART_NEED_KB / 1048576)) GiB)")"
 }
@@ -309,10 +325,49 @@ cleanup() {
     rm -f -- "$IMAGE_FILE" && log "deleted image $IMAGE_FILE" || log "WARN: could not delete $IMAGE_FILE"
   fi
   [[ -n "$WORK_TMP" ]] && rm -rf -- "$WORK_TMP"
+  # 1.3.0: the marker goes last, so a run stopped inside this cleanup still leaves it for the guardian.
+  [[ "$MARKED" == "1" ]] && rm -f -- "$ACTIVE_FILE"
   if [[ "$rc" -ne 0 && "$rc" -ne 2 && "$rc" -ne 75 && "${RESULT_WRITTEN:-0}" != "1" ]]; then
     write_result fail "${FAIL_REASON:-exit $rc}"
   fi
   exit "$rc"
+}
+
+# 1.3.0: what a run that never finished its cleanup left (from its marker: name, image, mount point): its container,
+# the mount, every loop device on the image, the image.
+remove_run_leftovers() {
+  local name="$1" image="$2" mount="$3" dev
+  if docker inspect "$name" >/dev/null 2>&1; then
+    docker unpause "$name" >/dev/null 2>&1 || true
+    docker rm -f "$name" >/dev/null 2>&1 && log "${4}removed container $name"
+  fi
+  if [[ -n "$mount" ]] && mountpoint -q "$mount"; then
+    for _ in 1 2 3 4 5; do sudo -n umount "$mount" 2>/dev/null && break; sleep 3; done
+    mountpoint -q "$mount" && log "${4}WARN: $mount is still mounted" || log "${4}unmounted $mount"
+  fi
+  if [[ -n "$image" ]]; then
+    for dev in $(losetup -j "$image" 2>/dev/null | cut -d: -f1); do
+      sudo -n losetup -d "$dev" 2>/dev/null && log "${4}detached $dev"
+    done
+    [[ -e "$image" ]] && { rm -f -- "$image" && log "${4}deleted image $image" || log "${4}WARN: could not delete $image"; }
+  fi
+}
+
+# 1.3.0: the guardian, started with setsid so the cron's timeout does not signal it. It waits for the run (pid) to
+# end, however it ends; a marker still naming that run means its cleanup never ran, so it removes what the run left.
+guard_main() {
+  local pid="$1" name="$2" act=()
+  tail --pid="$pid" -f /dev/null 2>/dev/null || true
+  [[ -s "$ACTIVE_FILE" ]] || exit 0
+  mapfile -t act < "$ACTIVE_FILE"
+  [[ "${act[0]:-}" == "$name" ]] || exit 0
+  log "guard: the restore test $name ended without its cleanup; removing what it left"
+  remove_run_leftovers "${act[0]}" "${act[1]:-}" "${act[2]:-}" "guard: "
+  rm -f -- "$ACTIVE_FILE"
+  # The run wrote no result; record that it did not finish, so the backup check reports it.
+  STARTED_UTC=""
+  write_result fail "the run $name was killed before it finished; its guardian removed the container, mount and image it left"
+  log "guard: done"
 }
 
 run_locked() {
@@ -326,8 +381,17 @@ run_locked() {
   pg_uid="$(docker exec "$LIVE_CONTAINER" id -u postgres)"
   ls "$DEST_ROOT" >/dev/null 2>&1 || die "destination not readable: $DEST_ROOT"
   check_settings
+  # 1.3.0: a marker left by an earlier run means that run (and its guardian) never cleaned up, for example after a
+  # machine crash; this run holds the lock, so no other test owns those things. Remove them before the space math.
+  if [[ -s "$ACTIVE_FILE" ]]; then
+    local old=()
+    mapfile -t old < "$ACTIVE_FILE"
+    log "an earlier run ($(head -n 1 "$ACTIVE_FILE")) left its marker; removing what it left"
+    remove_run_leftovers "${old[0]:-}" "${old[1]:-}" "${old[2]:-}" ""
+    rm -f -- "$ACTIVE_FILE"
+  fi
   space_math
-  (( AFTER_KB >= NIGHTLY_NEED_KB )) || die "the staging drive $STAGING_DRIVE would keep $((AFTER_KB / 1048576)) GiB free, under the nightly's $((NIGHTLY_NEED_KB / 1048576)) GiB; not starting"
+  (( STAGING_FREE_KB >= SPACE_NEED_KB )) || die "the staging drive $STAGING_DRIVE has $((STAGING_FREE_KB / 1048576)) GiB free; the test needs $((SPACE_NEED_KB / 1048576)) GiB (image + floor $((DURING_NEED_KB / 1048576)) GiB now, the nightly's $((NIGHTLY_NEED_KB / 1048576)) GiB after); not starting"
   [[ ! -e "$IMAGE_FILE" ]] || die "an earlier image is still present: $IMAGE_FILE (delete it after checking no test runs)"
   mountpoint -q "$MOUNT_DIR" && die "$MOUNT_DIR is already mounted"
 
@@ -382,6 +446,11 @@ run_locked() {
   fi
 
   WORK_TMP="$(mktemp -d /tmp/agent-memory-restore-test.XXXXXX)"
+  # 1.3.0: the marker and the guardian come before anything that needs cleaning up exists.
+  printf '%s\n%s\n%s\n%s\n' "$NAME" "$IMAGE_FILE" "$MOUNT_DIR" "$$" > "$ACTIVE_FILE.tmp" && mv -f "$ACTIVE_FILE.tmp" "$ACTIVE_FILE"
+  MARKED=1
+  setsid "$(readlink -f "$0")" guard "$$" "$NAME" < /dev/null &
+  log "guardian started (pid $!) for $NAME"
   truncate -s "${IMAGE_GIB}G" "$IMAGE_FILE"; IMAGE_CREATED=1
   mkfs.ext4 -F -q -m 0 -T largefile -J size=256 -E lazy_itable_init=1,lazy_journal_init=1 -L amrestoretest "$IMAGE_FILE"
   LOOP_DEV="$(sudo -n losetup --direct-io=on --find --show "$IMAGE_FILE")"
@@ -756,7 +825,8 @@ PY
 case "${1:-}" in
   plan)
     space_math
-    (( AFTER_KB >= NIGHTLY_NEED_KB )) && log "plan: space ok" || log "plan: would refuse (the nightly's staging would not fit)"
+    (( STAGING_FREE_KB >= SPACE_NEED_KB )) && log "plan: space ok" || log "plan: would refuse (no room for the image and the floor, or for the next nightly)"
+    [[ -s "$ACTIVE_FILE" ]] && log "plan: an earlier run left its marker ($(head -n 1 "$ACTIVE_FILE")); a run removes what it names first"
     log "plan: would hash $DUMP, restore it into a throwaway container on a ${IMAGE_GIB} GiB ext4 image at $IMAGE_FILE, count every table, compare with live, delete the image"
     log "plan: $KEYED_TABLES compared id by id; deletes allowed only by the purge of $PURGE_LINKS_TABLE ($PURGE_EVENT_TYPE / $PURGE_SOURCE); in-flight window ${IN_FLIGHT_SECONDS}s"
     ;;
@@ -768,5 +838,6 @@ case "${1:-}" in
     exit "$rc"
     ;;
   run-locked) run_locked ;;
-  *) sed -n '2,45p' "$0"; exit 2 ;;
+  guard) guard_main "${2:-0}" "${3:-}" ;;
+  *) sed -n '2,53p' "$0"; exit 2 ;;
 esac
