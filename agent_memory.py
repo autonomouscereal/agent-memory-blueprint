@@ -86,10 +86,33 @@ load_local_env(Path(os.getenv("AGENT_MEMORY_ENV_FILE") or BACKEND_DIR / ".env"))
 VECTOR_DIMS = 384
 DEFAULT_SEARCH_CANDIDATES = 400
 MAX_SEARCH_CANDIDATES = 2000
+# Partial GIN indexes over the rows that hold what a person typed
+# (event_type user_prompt, 1.7% of the table). A full-text or substring scope
+# on that event type reads them instead of every match in the table: on
+# 12-22 "binding" matched 119k rows on 88k heap pages, 731 of them prompts.
+# init builds them concurrently; fastupdate is off, so a search never reads
+# a pending list and a prompt insert never flushes one.
+PROMPT_EVENT_TYPE = "user_prompt"
+PROMPT_TEXT_INDEX = "agent_memory_events_prompt_search_idx"
+PROMPT_TRIGRAM_INDEX = "agent_memory_events_prompt_trgm_idx"
+PROMPT_INDEX_DDL = {
+    PROMPT_TEXT_INDEX: f"""
+        CREATE INDEX CONCURRENTLY {PROMPT_TEXT_INDEX}
+        ON agent_memory_events USING GIN (search_vector) WITH (fastupdate = off)
+        WHERE event_type = '{PROMPT_EVENT_TYPE}'
+    """,
+    PROMPT_TRIGRAM_INDEX: f"""
+        CREATE INDEX CONCURRENTLY {PROMPT_TRIGRAM_INDEX}
+        ON agent_memory_events USING GIN (content gin_trgm_ops) WITH (fastupdate = off)
+        WHERE event_type = '{PROMPT_EVENT_TYPE}'
+    """,
+}
 # v3: cache entries are validated against per-space counters
 # (agent_memory_space_search_state), not the global revision. Older clients
-# keep reading their own v2 keys, so the two never mix.
-SEARCH_CACHE_VERSION = "hybrid-v3-space"
+# keep reading their own v2 keys, so the two never mix. v4: the full-text
+# leg also draws matches from the whole history (history_text_match_ids), so
+# a v3 entry holds a pool picked another way.
+SEARCH_CACHE_VERSION = "hybrid-v4-history"
 DEFAULT_MIN_SEARCH_SCORE = float(os.getenv("AGENT_MEMORY_MIN_SEARCH_SCORE", "0.18"))
 # Certified facts (agent_memory_certifications): an event a person signed off
 # on gets this much added to its search score. The score floor is applied to
@@ -418,6 +441,9 @@ class SearchBudget:
         self.leg_ms = leg_ms
         self.deadline = time.monotonic() + total_ms / 1000
         self.legs: list[dict[str, Any]] = []
+        # Set by history_text_match_ids when a term had too many matches to
+        # read them all, so it read windows spread over the history instead.
+        self.sampled: dict[str, Any] | None = None
 
     def leg_timeout_ms(self) -> int:
         remaining = int((self.deadline - time.monotonic()) * 1000)
@@ -445,7 +471,8 @@ class SearchBudget:
 
     def report(self, kind: str) -> None:
         if env_flag("AGENT_MEMORY_SEARCH_DEBUG", False):
-            print(json.dumps({"search_debug": kind, "complete": self.complete, "legs": self.legs}), file=sys.stderr)
+            print(json.dumps({"search_debug": kind, "complete": self.complete, "legs": self.legs,
+                              "sampled": self.sampled}), file=sys.stderr)
 
 
 async def search_session_settings(conn: asyncpg.Connection) -> None:
@@ -466,6 +493,179 @@ async def search_session_settings(conn: asyncpg.Connection) -> None:
     )
 
 
+def prompt_scope(scope: dict[str, Any]) -> bool:
+    """True when the scope's event type is the one the prompt partial indexes cover."""
+    return scope.get("event_type") == PROMPT_EVENT_TYPE
+
+
+def scope_conditions(start: int, scope: dict[str, Any]) -> tuple[list[str], list[Any]]:
+    """scope_filters for the full-text and substring legs, numbered from $[start].
+
+    A user_prompt scope gets the prompt indexes' own predicate as a literal
+    instead of a parameter, so the planner can match those partial indexes
+    under a generic plan too, where a $n value is unknown.
+    """
+    if not prompt_scope(scope):
+        return scope_filters(start, **scope)
+    conditions, values = scope_filters(start, **{**scope, "event_type": ""})
+    return [*conditions, f"event_type = '{PROMPT_EVENT_TYPE}'"], values
+
+
+def plan_estimates(plan: Any) -> tuple[float, float]:
+    """(total cost, estimated heap visits) of an EXPLAIN (FORMAT JSON) result.
+
+    The heap visits are the rows the first Bitmap Heap Scan's input bitmap is
+    expected to hold, before any filter: what a bitmap pass reads.
+    """
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+    root = plan[0]["Plan"]
+    queue = [root]
+    while queue:
+        node = queue.pop(0)
+        if node.get("Node Type") == "Bitmap Heap Scan":
+            inputs = node.get("Plans") or [node]
+            return float(root.get("Total Cost", 0.0)), float(inputs[0].get("Plan Rows", 0.0))
+        queue.extend(node.get("Plans") or [])
+    return float(root.get("Total Cost", 0.0)), float(root.get("Plan Rows", 0.0))
+
+
+def spread_ids(ids: list[int], count: int) -> list[int]:
+    """[count] of [ids] (newest first) picked evenly from the newest to the oldest."""
+    if count <= 0:
+        return []
+    if len(ids) <= count:
+        return list(ids)
+    if count == 1:
+        return [ids[0]]
+    step = (len(ids) - 1) / (count - 1)
+    return [ids[round(i * step)] for i in range(count)]
+
+
+async def bitmap_scans_only(conn: asyncpg.Connection, on: bool) -> None:
+    """Turn seq scans and plain index scans off (or back on) for this transaction."""
+    value = "on" if on else "off"
+    await conn.execute(f"SELECT set_config('enable_seqscan', '{value}', true)")
+    await conn.execute(f"SELECT set_config('enable_indexscan', '{value}', true)")
+
+
+async def history_text_match_ids(
+    conn: asyncpg.Connection,
+    budget: SearchBudget,
+    *,
+    tsquery_function: str,
+    query: str,
+    scope: dict[str, Any],
+    need: int,
+    lower_id: int,
+    upper_id: int,
+) -> list[int]:
+    """Full-text matches in (lower_id, upper_id], at most [need], spread from the newest to the oldest.
+
+    Each match a pass returns costs a heap visit (its id and the scope columns
+    live in the heap, and a GIN index only yields row addresses), and a
+    bitmap pass sorts every match before its LIMIT. On 12-22 "session binding"
+    matched 102k rows on 78k heap pages: 2.5 s with the pages cached and past
+    the 5 s leg timeout when they were not (five cancels at 16:51-16:52Z). So
+    the planner first prices the full pass (EXPLAIN, under 10 ms):
+
+    - Total cost at most AGENT_MEMORY_SEARCH_FULL_PASS_COST (20000, about 5k
+      random pages): run it. Every match, newest first; more than [need] are
+      thinned evenly, so old rows stay in the pool.
+    - Above that: AGENT_MEMORY_SEARCH_HISTORY_WINDOWS (12) narrow id windows
+      spread evenly over the range, in one query whose plan ANDs the GIN
+      bitmap with an OR of primary-key ranges. Each window's width comes from
+      the estimate, so the windows hold about 2 x [need] matches together
+      (at most AGENT_MEMORY_SEARCH_HISTORY_VISITS, 2000) whatever the term's
+      match count. When the matches the windows found project to at most
+      AGENT_MEMORY_SEARCH_FULL_PASS_ROWS (20000) over the whole range, the
+      full pass runs after all; otherwise, or when that pass times out, the
+      windows' matches are the sample and budget.sampled records the
+      projection.
+
+    Bitmap scans only, no seq scan and no row-by-row index walk: scope filters
+    can AND their btree bitmaps (space, agent and event type) with the GIN
+    bitmap, and no plan reads a large scope row by row and detoasts each
+    search_vector. A user_prompt scope reads the prompt partial index.
+    """
+    if tsquery_function not in {"plainto_tsquery", "websearch_to_tsquery"}:
+        raise ValueError(f"unsupported tsquery function: {tsquery_function}")
+    if need <= 0 or upper_id <= lower_id:
+        return []
+    match = f"search_vector @@ {tsquery_function}('english', $1)"
+    conditions, values = scope_conditions(4, scope)
+    cap = MAX_SEARCH_CANDIDATES * 10
+    # (id + 0): the range must not become a primary-key bitmap over most of the table.
+    full_sql = f"""
+        SELECT id
+        FROM agent_memory_events
+        WHERE {" AND ".join([*conditions, match])}
+          AND (id + 0) > $2 AND (id + 0) <= $3
+        ORDER BY id DESC
+        LIMIT ${4 + len(values)}
+    """
+    full_args = (query, lower_id, upper_id, *values, cap)
+    await bitmap_scans_only(conn, False)
+    try:
+        plan = await budget.fetch(conn, "text_plan", "EXPLAIN (FORMAT JSON) " + full_sql, *full_args)
+        if not plan:
+            return []
+        cost, visits = plan_estimates(plan[0][0])
+        if cost <= env_int("AGENT_MEMORY_SEARCH_FULL_PASS_COST", 20000, minimum=100, maximum=10_000_000):
+            rows = await budget.fetch(conn, "text_older", full_sql, *full_args)
+            return spread_ids([int(row["id"]) for row in rows or []], need)
+        count = env_int("AGENT_MEMORY_SEARCH_HISTORY_WINDOWS", 12, minimum=1, maximum=64)
+        target = min(2 * need, env_int("AGENT_MEMORY_SEARCH_HISTORY_VISITS", 2000, minimum=50, maximum=50000))
+        span = upper_id - lower_id
+        width = max(1, int(math.ceil(target / count) * span / max(visits, 1.0)))
+        bounds: list[int] = []
+        previous = lower_id
+        for k in range(1, count + 1):
+            high = lower_id + span * k // count
+            # Never below the previous window's end: windows that are wide
+            # enough meet and cover the range with no gap and no overlap.
+            bounds += [max(previous, high - width), high]
+            previous = high
+        whole = all(low == high_before for low, high_before in zip(bounds[0::2], [lower_id, *bounds[1::2]]))
+        conditions, values = scope_conditions(2, scope)
+        first = 2 + len(values)
+        ranges = " OR ".join(f"(id > ${first + 2 * k} AND id <= ${first + 2 * k + 1})" for k in range(count))
+        windows = await budget.fetch(
+            conn,
+            "text_windows",
+            f"""
+            SELECT id
+            FROM agent_memory_events
+            WHERE {" AND ".join([*conditions, match])}
+              AND ({ranges})
+            LIMIT ${first + 2 * count}
+            """,
+            query, *values, *bounds, cap,
+        )
+        found = sorted((int(row["id"]) for row in windows or []), reverse=True)
+        if whole:
+            return spread_ids(found, need)
+        # The windows measured the real match density. The planner prices
+        # every word missing from its statistics at one default (11,847 rows
+        # on 12-22, for "archaeology" with 106 matches as for "sculta" with
+        # 11k), so a projection under AGENT_MEMORY_SEARCH_FULL_PASS_ROWS
+        # (20000) reads every match after all.
+        covered = sum(high - low for low, high in zip(bounds[0::2], bounds[1::2]))
+        projected = len(found) * span / max(covered, 1)
+        full_rows = env_int("AGENT_MEMORY_SEARCH_FULL_PASS_ROWS", 20000, minimum=100, maximum=1_000_000)
+        if windows is not None and len(found) < cap and projected <= full_rows:
+            rows = await budget.fetch(conn, "text_older", full_sql, *full_args)
+            # A pass cut at the cap holds only the newest matches: the
+            # windows' sample spans the history instead.
+            if rows is not None and len(rows) < cap:
+                return spread_ids([int(row["id"]) for row in rows], need)
+        budget.sampled = {"estimated_matches": round(projected if windows is not None else visits),
+                          "planner_estimate": round(visits), "windows": count, "window_ids": width}
+        return spread_ids(found, need)
+    finally:
+        await bitmap_scans_only(conn, True)
+
+
 async def newest_text_match_ids(
     conn: asyncpg.Connection,
     budget: SearchBudget,
@@ -478,32 +678,31 @@ async def newest_text_match_ids(
     lower_id: int = 0,
     window: int,
     enough: int | None = None,
+    history: bool = False,
 ) -> list[int]:
-    """Ids of the newest full-text matches in (lower_id, upper_id], at most [need].
+    """Ids of full-text matches in (lower_id, upper_id]: the newest first, then older ones.
 
     Ranking every match is what made a common word time out: ts_rank_cd reads
     each match's TOASTed search_vector, and "memory" matches about 170k rows.
-    So this collects the newest matches only, in two bounded passes, and the
-    caller ranks that pool.
+    So this collects a bounded pool, and the caller ranks that pool.
 
-    1. The newest [window] ids. The planner can walk the primary key backwards
-       and stop after [need] matches, so it reads at most [window] rows.
-    2. Only when that found fewer than [enough] (default [need]): the older ids
-       through the GIN index alone. OFFSET 0 keeps the scope filters out of the
-       inner scan, and seq scans are off, so no plan filters a large space row
-       by row and detoasts each search_vector; the cost follows the number of
-       matches. With a space filter, the pass uses bitmap scans only instead,
-       so the planner can AND the GIN bitmap with the space index: "memory" in
-       a 64k-row space read 4,561 heap pages that way instead of all 109k pages
-       holding the word's 171k matches (0.06 s against 0.33 s warm). A rare
-       word costs about 0.05 s more, the price of the space bitmap.
+    1. The newest [window] ids, at most [need] matches. The planner can walk
+       the primary key backwards and stop after [need] matches, so it reads at
+       most [window] rows.
+    2. The older ids through history_text_match_ids, which reads every match
+       when that is cheap and windows spread over the history when it is not.
+       Search (history False) runs it only when the newest window held fewer
+       than [enough] (default [need]) and asks it for the rest of [need]. grep
+       (history True) always runs it and asks for at least half of [need], so
+       a word the newest rows repeat still finds what was said months ago;
+       its pool then holds up to 1.5 x [need] ids.
     """
     enough = need if enough is None else max(1, min(enough, need))
     if tsquery_function not in {"plainto_tsquery", "websearch_to_tsquery"}:
         raise ValueError(f"unsupported tsquery function: {tsquery_function}")
     ids: list[int] = []
     floor = max(lower_id, upper_id - window)
-    conditions, values = scope_filters(5, **scope)
+    conditions, values = scope_conditions(5, scope)
     # Scope conditions come first: PostgreSQL keeps the written order for
     # equally cheap quals, so a space test runs before the tsvector test.
     where = " AND ".join([*conditions, "id > $2", "id <= $3", f"search_vector @@ {tsquery_function}('english', $1)"])
@@ -520,45 +719,17 @@ async def newest_text_match_ids(
         query, floor, upper_id, need, *values,
     )
     ids.extend(int(row["id"]) for row in rows or [])
-    if rows is None or len(ids) >= enough or floor <= lower_id:
+    # grep goes on to the older rows when the newest window timed out (an IO
+    # stall on the database host, 12-22 17:15Z); search keeps the budget for
+    # its other legs.
+    if floor <= lower_id or (not history and (rows is None or len(ids) >= enough)):
         return ids[:need]
-    outer_where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-    spaced = bool(scope.get("space")) and not scope.get("all_spaces")
-    await conn.execute("SELECT set_config('enable_seqscan', 'off', true)")
-    if spaced:
-        await conn.execute("SELECT set_config('enable_indexscan', 'off', true)")
-    try:
-        if spaced:
-            sql = f"""
-            SELECT id
-            FROM agent_memory_events
-            WHERE {" AND ".join(conditions)}
-              AND search_vector @@ {tsquery_function}('english', $1)
-              AND (id + 0) > $2 AND (id + 0) <= $3
-            ORDER BY id DESC
-            LIMIT $4
-            """
-        else:
-            sql = f"""
-            SELECT m.id
-            FROM (
-                SELECT id, space, agent, event_type, memory_kind, tags, created_at
-                FROM agent_memory_events
-                WHERE search_vector @@ {tsquery_function}('english', $1)
-                  AND (id + 0) > $2 AND (id + 0) <= $3
-                OFFSET 0
-            ) m
-            {outer_where}
-            ORDER BY m.id DESC
-            LIMIT $4
-            """
-        rows = await budget.fetch(conn, "text_older", sql, query, lower_id, floor, need - len(ids), *values)
-    finally:
-        await conn.execute("SELECT set_config('enable_seqscan', 'on', true)")
-        if spaced:
-            await conn.execute("SELECT set_config('enable_indexscan', 'on', true)")
-    ids.extend(int(row["id"]) for row in rows or [])
-    return ids[:need]
+    older_need = max(need - len(ids), need // 2) if history else need - len(ids)
+    older = await history_text_match_ids(
+        conn, budget, tsquery_function=tsquery_function, query=query, scope=scope, need=older_need,
+        lower_id=lower_id, upper_id=floor,
+    )
+    return ids[:need] + older
 
 
 async def newest_substring_match_ids(
@@ -582,10 +753,39 @@ async def newest_substring_match_ids(
     matches found in time. Slices stay small (20k ids) because for a larger
     range the planner drops the BitmapAnd with the id range and rechecks every
     trigram candidate in the table, once per slice.
+
+    A user_prompt scope instead reads the prompt trigram index in one pass
+    over the whole range (bitmap scans only), since its candidates are
+    prompts, not tool outputs: every match when there are at most [need],
+    otherwise [need] of them spread from the newest to the oldest. The slice
+    walk took 15-120 s to reach prompts a few weeks old on 12-22. If that
+    pass times out, the slice walk runs with the budget left.
     """
     ids: list[int] = []
-    conditions, values = scope_filters(5, **scope)
+    conditions, values = scope_conditions(5, scope)
     where = " AND ".join([*conditions, "id > $2", "id <= $3", "content ILIKE '%' || $1 || '%'"])
+    if prompt_scope(scope):
+        await bitmap_scans_only(conn, False)
+        try:
+            rows = await budget.fetch(
+                conn,
+                "substring_prompts",
+                f"""
+                SELECT id
+                FROM agent_memory_events
+                WHERE {where}
+                ORDER BY id DESC
+                LIMIT $4
+                """,
+                query, lower_id, upper_id, MAX_SEARCH_CANDIDATES * 10, *values,
+            )
+        finally:
+            await bitmap_scans_only(conn, True)
+        if rows is not None:
+            return spread_ids([int(row["id"]) for row in rows], need)
+        # The one pass timed out (31,804 prompts contain "the", 1.75 s from a
+        # cold cache on 12-22, longer in an IO stall): the slice walk below
+        # still returns the newest matches it reaches in the time left.
     size = slice_rows or env_int("AGENT_MEMORY_GREP_SLICE_ROWS", 20000, minimum=1000, maximum=200000)
     high = upper_id
     while high > lower_id and len(ids) < need:
@@ -1466,6 +1666,10 @@ async def init_db_async(*, recount_spaces: bool = False) -> dict[str, Any]:
             ON agent_memory_events (session_id, created_at DESC)
             WHERE session_id IS NOT NULL
         """)
+        # grep and search over user prompts (PROMPT_INDEX_DDL): "binding" in
+        # prompts visited all 119k matches in the table, 731 of them prompts.
+        for name, ddl in PROMPT_INDEX_DDL.items():
+            await _ensure_index_concurrently(conn, name, ddl)
         for key in IDENTITY_AUDIT_KEYS:
             # NULLS LAST matches audit's identity ORDER BY, which the plain
             # created_at index (NULLS FIRST) cannot serve; see audit_events_async.
@@ -2554,11 +2758,14 @@ async def grep_events_async(
     contains: bool = False,
     timeout_ms: int = 15000,
 ) -> list[dict[str, Any]]:
-    """Exact-term (full-text) or substring (--contains) matches, from the newest rows.
+    """Exact-term (full-text) or substring (--contains) matches over the whole history.
 
-    Both modes first collect a bounded pool of the newest matches and only
-    rank that pool, by ts_rank_cd or by trigram similarity. A word with
-    hundreds of thousands of matches no longer ranks every one of them.
+    Both modes first collect a bounded pool of matches and only rank that
+    pool, by ts_rank_cd or by trigram similarity. A word with hundreds of
+    thousands of matches no longer ranks every one of them. The full-text
+    pool holds the newest matches and older ones from the whole history
+    (newest_text_match_ids); a substring pool walks slices from the newest,
+    except over user prompts, which one indexed pass reads whole.
     """
     query = (query or "").strip()
     if not query:
@@ -2574,6 +2781,7 @@ async def grep_events_async(
         "tags": tags,
         "since": parse_datetime_arg(since),
     }
+    text_need = min(MAX_SEARCH_CANDIDATES, max(200, limit * 20))
     conn = await connect()
     try:
         await conn.execute(f"SET statement_timeout = {timeout_ms}")
@@ -2584,24 +2792,27 @@ async def grep_events_async(
             await search_session_settings(conn)
             upper_id = int(await conn.fetchval("SELECT COALESCE(max(id), 0) FROM agent_memory_events") or 0)
             if contains:
-                # Twice [limit] of the newest matches, ranked by similarity.
+                # Ranked by similarity: twice [limit] of the newest matches, or
+                # over user prompts as many as the full-text pool holds.
                 pool = await newest_substring_match_ids(
-                    conn, budget, query=query, scope=scope, need=min(1000, limit * 2), upper_id=upper_id,
+                    conn, budget, query=query, scope=scope, upper_id=upper_id,
+                    need=text_need if prompt_scope(scope) else min(1000, limit * 2),
                 )
                 score_sql = "similarity(e.content, $1)"
             else:
-                # Rank the newest matches; read older rows only when the newest
-                # window holds fewer than max(5 x limit, 50) of them.
+                # Rank the newest matches together with older ones drawn from
+                # the whole history, so a word today's rows repeat still finds
+                # what was said months ago.
                 pool = await newest_text_match_ids(
                     conn,
                     budget,
                     tsquery_function="websearch_to_tsquery",
                     query=query,
                     scope=scope,
-                    need=min(MAX_SEARCH_CANDIDATES, max(200, limit * 20)),
-                    enough=max(50, limit * 5),
+                    need=text_need,
                     upper_id=upper_id,
                     window=env_int("AGENT_MEMORY_SEARCH_RECENT_WINDOW", 20000, minimum=1000, maximum=1000000),
+                    history=True,
                 )
                 score_sql = "ts_rank_cd(e.search_vector, websearch_to_tsquery('english', $1))"
             rows = []
@@ -2622,12 +2833,18 @@ async def grep_events_async(
                     query, pool, limit,
                 ) or []
         budget.report("grep")
+        # Both notes go to stderr, which --json callers keep apart from the result list.
         if not budget.complete:
-            # Still a valid answer: the newest matches found in time. Say so on
-            # stderr, which --json callers keep apart from the result list.
+            # Still a valid answer: the newest matches found in time.
             print(
                 f"grep: the {timeout_ms} ms budget ran out before every row was searched; "
                 "these are the newest matches found. Narrow with --space or --since.",
+                file=sys.stderr,
+            )
+        elif budget.sampled:
+            print(
+                f"grep: about {budget.sampled['estimated_matches']:,} older rows match; the older ones ranked are "
+                "a sample spread over the whole history. Add words, --event-type, --space or --since to rank them all.",
                 file=sys.stderr,
             )
         return [dict(row) for row in rows]

@@ -762,6 +762,20 @@ CREATE INDEX agent_memory_events_identity_thread_id_newest_idx ON public.agent_m
 
 
 --
+-- Name: agent_memory_events_prompt_search_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_prompt_search_idx ON public.agent_memory_events USING gin (search_vector) WITH (fastupdate=off) WHERE (event_type = 'user_prompt'::text);
+
+
+--
+-- Name: agent_memory_events_prompt_trgm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX agent_memory_events_prompt_trgm_idx ON public.agent_memory_events USING gin (content public.gin_trgm_ops) WITH (fastupdate=off) WHERE (event_type = 'user_prompt'::text);
+
+
+--
 -- Name: agent_memory_events_search_idx; Type: INDEX; Schema: public; Owner: -
 --
 

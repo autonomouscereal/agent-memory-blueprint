@@ -1,16 +1,20 @@
 """Bounded search legs and the per-space search cache.
 
 These run against a scripted connection, so they pin the SQL shapes that keep
-search and grep inside their timeouts on a 1.5M-row table: newest-first
-full-text pools instead of ranking every match, per-leg timeouts that degrade
+search and grep inside their timeouts on a 2.5M-row table: bounded
+full-text pools (the newest matches, then older ones read in full when the
+plan is cheap or from windows spread over the history when it is not)
+instead of ranking every match, per-leg timeouts that degrade
 instead of failing, and cache entries validated by per-space counters. The
 live check is test_search_live.py.
 """
+import io
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -85,12 +89,23 @@ def scored(row_id, score, **extra):
     return row
 
 
+def explain_plan(cost, visits):
+    """An EXPLAIN (FORMAT JSON) row as asyncpg returns it: one column holding the decoded plan list."""
+    plan = [{"Plan": {"Node Type": "Limit", "Total Cost": cost, "Plan Rows": 3, "Plans": [
+        {"Node Type": "Sort", "Total Cost": cost, "Plan Rows": 3, "Plans": [
+            {"Node Type": "Bitmap Heap Scan", "Plan Rows": 3, "Plans": [
+                {"Node Type": "Bitmap Index Scan", "Plan Rows": visits}]}]}]}}]
+    return [[plan]]
+
+
 def base_rules(max_id=1000, cache_row=None, state=None, text_recent=(), text_older=(), vector=(), partial=None,
-               score_rows=None, in_range=None, certifications=True, certified=()):
+               score_rows=None, in_range=None, certifications=True, certified=(), plan=None, text_windows=()):
     state = state or {"inserted_rows": 50, "mutation_revision": 0}
     partial = partial if partial is not None else []
     score_rows = score_rows if score_rows is not None else []
     rules = [
+        # First: the priced full pass holds the text of the full pass itself.
+        ("EXPLAIN (FORMAT JSON)", plan if plan is not None else explain_plan(100.0, 10)),
         ("COALESCE(max(id), 0)", max_id),
         ("to_regclass('public.agent_memory_space_search_state') IS NOT NULL", True),
         # tables_present(): the certifications table added by a newer init.
@@ -101,10 +116,10 @@ def base_rules(max_id=1000, cache_row=None, state=None, text_recent=(), text_old
         # The certified leg: ids from the certifications table, then those rows by primary key.
         ("FROM agent_memory_certifications WHERE revoked_at IS NULL", lambda args: [{"event_id": i} for i in certified]),
         ("WHERE id = ANY($1::BIGINT[])", lambda args: [{"id": i} for i in args[0]]),
-        # The older pass in a space (bitmap scans only); it ends like the recent pass.
-        ("AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $4", lambda args: [{"id": i} for i in text_older]),
+        # The older passes (bitmap scans only): every match, or windows spread over the history.
+        ("AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $", lambda args: [{"id": i} for i in text_older]),
+        ("AND ((id > $", lambda args: [{"id": i} for i in text_windows]),
         ("ORDER BY id DESC LIMIT $4", lambda args: [{"id": i} for i in text_recent]),
-        ("OFFSET 0", lambda args: [{"id": i} for i in text_older]),
         ("ORDER BY ts_rank_cd(search_vector", lambda args: [{"id": i} for i in list(args[1])[:args[2]]]),
         ("partial_score", partial),
         ("AS score", score_rows),
@@ -198,7 +213,7 @@ class NewestTextMatchTests(unittest.IsolatedAsyncioTestCase):
         args = [args for kind, _sql, args in conn.calls if kind == "fetch"][0]
         self.assertEqual(args[:4], ("memory", 800, 1000, 10))
 
-    async def test_rare_word_reads_older_rows_through_the_gin_index_only(self):
+    async def test_rare_word_reads_every_older_match_when_the_plan_is_cheap(self):
         conn = FakeConnection(base_rules(text_recent=[999], text_older=[40, 7]))
         budget = agent_memory.SearchBudget(15000, 5000)
         ids = await agent_memory.newest_text_match_ids(
@@ -206,16 +221,24 @@ class NewestTextMatchTests(unittest.IsolatedAsyncioTestCase):
             scope={"agent": "Codex"}, need=10, upper_id=1000, window=200,
         )
         self.assertEqual(ids, [999, 40, 7])
-        older = conn.sql("fetch")[1]
-        self.assertIn("OFFSET 0", older)
-        self.assertIn("(id + 0) > $2 AND (id + 0) <= $3", older)
-        self.assertIn("WHERE agent = $5 ORDER BY m.id DESC LIMIT $4", older)
-        executes = conn.sql("execute")
-        self.assertIn("SELECT set_config('enable_seqscan', 'off', true)", executes)
-        self.assertNotIn("SELECT set_config('enable_indexscan', 'off', true)", executes)
-        self.assertEqual(executes[-1], "SELECT set_config('enable_seqscan', 'on', true)")
-        args = [args for kind, _sql, args in conn.calls if kind == "fetch"][1]
-        self.assertEqual(args[:4], ("zygote", 0, 800, 9))
+        plan, older = conn.sql("fetch")[1:3]
+        # Priced first, then run as priced: one scan with the scope test beside
+        # the tsvector test, so the planner can AND a scope index's bitmap with
+        # the GIN bitmap. No OFFSET 0 fence: bitmap scans only.
+        self.assertTrue(plan.startswith("EXPLAIN (FORMAT JSON) SELECT id"))
+        self.assertEqual(plan, "EXPLAIN (FORMAT JSON) " + older)
+        self.assertNotIn("OFFSET 0", older)
+        self.assertIn("WHERE agent = $4 AND search_vector @@ websearch_to_tsquery('english', $1) "
+                      "AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $5", older)
+        self.assertEqual([sql for sql in conn.sql("execute") if "enable_" in sql], [
+            "SELECT set_config('enable_seqscan', 'off', true)", "SELECT set_config('enable_indexscan', 'off', true)",
+            "SELECT set_config('enable_seqscan', 'on', true)", "SELECT set_config('enable_indexscan', 'on', true)",
+        ])
+        self.assertEqual(conn.sql("execute")[-1], "SELECT set_config('enable_indexscan', 'on', true)")
+        args = [args for kind, _sql, args in conn.calls if kind == "fetch"]
+        self.assertEqual(args[1], args[2])
+        self.assertEqual(args[2], ("zygote", 0, 800, "Codex", 20000))
+        self.assertIsNone(budget.sampled)
 
     async def test_older_pass_in_a_space_lets_the_planner_and_the_space_index(self):
         conn = FakeConnection(base_rules(text_recent=[999], text_older=[40, 7]))
@@ -225,20 +248,153 @@ class NewestTextMatchTests(unittest.IsolatedAsyncioTestCase):
             scope={"space": "workspace/a"}, need=10, upper_id=1000, window=200,
         )
         self.assertEqual(ids, [999, 40, 7])
-        older = conn.sql("fetch")[1]
-        # No OFFSET 0 fence: the space test and the tsvector test sit in one scan,
-        # so the planner can AND the space index bitmap with the GIN bitmap.
-        self.assertNotIn("OFFSET 0", older)
-        self.assertIn("WHERE space = $5 AND search_vector @@ plainto_tsquery('english', $1) "
-                      "AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $4", older)
-        executes = conn.sql("execute")
-        # Bitmap scans only: no seq scan and no row-by-row index walk.
-        self.assertIn("SELECT set_config('enable_seqscan', 'off', true)", executes)
-        self.assertIn("SELECT set_config('enable_indexscan', 'off', true)", executes)
-        self.assertEqual(executes[-2:], ["SELECT set_config('enable_seqscan', 'on', true)",
-                                         "SELECT set_config('enable_indexscan', 'on', true)"])
-        args = [args for kind, _sql, args in conn.calls if kind == "fetch"][1]
-        self.assertEqual(args[:5], ("memory", 0, 800, 9, "workspace/a"))
+        older = conn.sql("fetch")[2]
+        self.assertIn("WHERE space = $4 AND search_vector @@ plainto_tsquery('english', $1) "
+                      "AND (id + 0) > $2 AND (id + 0) <= $3 ORDER BY id DESC LIMIT $5", older)
+        args = [args for kind, _sql, args in conn.calls if kind == "fetch"][2]
+        self.assertEqual(args, ("memory", 0, 800, "workspace/a", 20000))
+
+    async def test_many_older_matches_are_thinned_evenly_not_cut_to_the_newest(self):
+        conn = FakeConnection(base_rules(text_recent=[], text_older=range(800, 0, -1)))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="plainto_tsquery", query="zygote",
+            scope={}, need=5, upper_id=1000, window=200,
+        )
+        self.assertEqual(ids, [800, 600, 400, 201, 1])
+
+    async def test_expensive_plan_reads_narrow_windows_spread_over_the_history(self):
+        # "session binding" on 12-22: about 90k matches below the newest window.
+        floor = 2_530_000
+        older = list(range(floor, 0, -1000))   # 2,530 matches found in the windows
+        conn = FakeConnection(base_rules(max_id=floor + 20_000, text_recent=[floor + 5],
+                                         plan=explain_plan(225_731.25, 90_508), text_windows=older))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="session binding",
+            scope={}, need=500, upper_id=floor + 20_000, window=20_000,
+        )
+        windows_sql = [sql for sql in conn.sql("fetch") if "AND ((id > $" in sql]
+        self.assertEqual(len(windows_sql), 1, "one query for every window")
+        self.assertFalse([sql for sql in conn.sql("fetch") if "(id + 0)" in sql and "EXPLAIN" not in sql],
+                         "the priced full pass is not run")
+        self.assertIn("WHERE search_vector @@ websearch_to_tsquery('english', $1) AND ((id > $2 AND id <= $3) OR "
+                      "(id > $4 AND id <= $5)", windows_sql[0])
+        self.assertIn("(id > $24 AND id <= $25)) LIMIT $26", windows_sql[0])
+        args = [args for kind, sql, args in conn.calls if kind == "fetch" and "AND ((id > $" in sql][0]
+        bounds = args[1:-1]
+        self.assertEqual((args[0], args[-1]), ("session binding", 20000))
+        # 2 x need = 1000 matches over 12 windows: 84 each at 90,508 per 2.53M ids, 2,348 ids wide.
+        width = int(84 * floor / 90_508)
+        highs = list(bounds[1::2])
+        self.assertEqual(highs, [floor * k // 12 for k in range(1, 13)])
+        self.assertEqual([high - low for low, high in zip(bounds[0::2], highs)], [width] * 12)
+        # 2,530 matches in 12 x 2,348 ids project to about 227k over the 2.53M: far past a full pass.
+        self.assertEqual(budget.sampled, {"estimated_matches": round(2530 * floor / (12 * width)),
+                                          "planner_estimate": 90508, "windows": 12, "window_ids": width})
+        # The recent match, then 499 of the older ones from the newest to the oldest.
+        self.assertEqual(len(ids), 500)
+        self.assertEqual(ids[:3], [floor + 5, floor, floor - 5000])
+        self.assertEqual(ids[-1], older[-1])
+
+    async def test_a_word_priced_at_the_default_estimate_is_read_in_full_when_the_windows_find_few(self):
+        # "archaeology" on 12-22: priced at the planner's default of 11,847 rows (cost 42,884), 106 real matches.
+        floor = 2_530_000
+        every = list(range(floor - 7, 0, -(floor // 106)))[:106]
+        conn = FakeConnection(base_rules(max_id=floor + 20_000, text_recent=[], plan=explain_plan(42_884.0, 11_847),
+                                         text_windows=every[::30], text_older=every))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="archaeology",
+            scope={}, need=200, upper_id=floor + 20_000, window=20_000, history=True,
+        )
+        # 4 matches in 12 windows of 7,260 ids project to 116 over the 2.53M ids: read them all.
+        self.assertEqual(ids, every)
+        self.assertEqual([leg["leg"] for leg in budget.legs], ["text_recent", "text_plan", "text_windows", "text_older"])
+        plan, older = [sql for sql in conn.sql("fetch") if "(id + 0)" in sql]
+        self.assertEqual(plan, "EXPLAIN (FORMAT JSON) " + older)
+        self.assertIsNone(budget.sampled)
+
+    async def test_a_full_pass_that_times_out_after_the_windows_keeps_their_sample(self):
+        floor = 2_530_000
+        rules = base_rules(max_id=floor + 20_000, text_recent=[], plan=explain_plan(42_884.0, 11_847),
+                           text_windows=[900_000, 2_000_000])
+        # After the EXPLAIN rule, which holds the same text.
+        rules.insert(1, ("AND (id + 0) > $2 AND (id + 0) <= $3", asyncpg.QueryCanceledError("statement timeout")))
+        conn = FakeConnection(rules)
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="archaeology",
+            scope={}, need=200, upper_id=floor + 20_000, window=20_000, history=True,
+        )
+        self.assertEqual(ids, [2_000_000, 900_000])
+        self.assertEqual([(leg["leg"], leg["status"]) for leg in budget.legs], [
+            ("text_recent", "ok"), ("text_plan", "ok"), ("text_windows", "ok"), ("text_older", "timeout")])
+        width = int(34 * floor / 11_847)
+        self.assertEqual(budget.sampled, {"estimated_matches": round(2 * floor / (12 * width)),
+                                          "planner_estimate": 11847, "windows": 12, "window_ids": width})
+
+    async def test_windows_wide_enough_meet_and_cover_the_range(self):
+        conn = FakeConnection(base_rules(text_recent=[], plan=explain_plan(1e9, 3), text_windows=[10, 500]))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="plainto_tsquery", query="zygote",
+            scope={}, need=10, upper_id=1000, window=200,
+        )
+        self.assertEqual(ids, [500, 10])
+        args = [args for kind, sql, args in conn.calls if kind == "fetch" and "AND ((id > $" in sql][0]
+        lows, highs = list(args[1:-1:2]), list(args[2:-1:2])
+        self.assertEqual(highs, [800 * k // 12 for k in range(1, 13)])
+        self.assertEqual(lows, [0, *highs[:-1]], "no gap and no overlap")
+        self.assertIsNone(budget.sampled, "every older id was read")
+
+    async def test_grep_reads_the_history_even_when_the_newest_window_is_full(self):
+        conn = FakeConnection(base_rules(text_recent=range(1000, 980, -1), text_older=[300, 200, 100]))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="binding",
+            scope={}, need=20, upper_id=1000, window=200, history=True,
+        )
+        self.assertEqual(ids, [*range(1000, 980, -1), 300, 200, 100])
+        args = [args for kind, sql, args in conn.calls if kind == "fetch" and "EXPLAIN" in sql][0]
+        self.assertEqual(args[:3], ("binding", 0, 800), "half of need is asked of the history")
+
+    async def test_grep_reads_the_history_after_the_newest_window_timed_out(self):
+        rules = base_rules(text_older=[300])
+        rules.insert(1, ("id > $2 AND id <= $3 AND search_vector", asyncpg.QueryCanceledError("statement timeout")))
+        conn = FakeConnection(rules)
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="binding",
+            scope={}, need=20, upper_id=1000, window=200, history=True,
+        )
+        self.assertEqual(ids, [300])
+        self.assertEqual([leg["status"] for leg in budget.legs], ["timeout", "ok", "ok"])
+        # Search keeps its budget for the other legs instead.
+        conn = FakeConnection(rules)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, agent_memory.SearchBudget(15000, 5000), tsquery_function="plainto_tsquery", query="binding",
+            scope={}, need=20, upper_id=1000, window=200,
+        )
+        self.assertEqual(ids, [])
+        self.assertFalse([sql for sql in conn.sql("fetch") if "EXPLAIN" in sql])
+
+    async def test_prompt_scope_names_the_partial_index_predicate_as_a_literal(self):
+        conn = FakeConnection(base_rules(text_recent=[999], text_older=[40]))
+        budget = agent_memory.SearchBudget(15000, 5000)
+        ids = await agent_memory.newest_text_match_ids(
+            conn, budget, tsquery_function="websearch_to_tsquery", query="binding",
+            scope={"event_type": "user_prompt", "agent": "ClaudeCode"}, need=10, upper_id=1000, window=200,
+        )
+        self.assertEqual(ids, [999, 40])
+        recent, plan, older = conn.sql("fetch")
+        self.assertIn("WHERE agent = $5 AND event_type = 'user_prompt' AND id > $2", recent)
+        self.assertIn("WHERE agent = $4 AND event_type = 'user_prompt' AND search_vector @@", older)
+        fetch_args = [args for kind, _sql, args in conn.calls if kind == "fetch"]
+        self.assertEqual(fetch_args[0], ("binding", 800, 1000, 10, "ClaudeCode"))
+        self.assertEqual(fetch_args[2], ("binding", 0, 800, "ClaudeCode", 20000))
+        self.assertIn("WHERE event_type = 'user_prompt'", agent_memory.PROMPT_INDEX_DDL[agent_memory.PROMPT_TEXT_INDEX])
+        self.assertIn("WHERE event_type = 'user_prompt'", agent_memory.PROMPT_INDEX_DDL[agent_memory.PROMPT_TRIGRAM_INDEX])
 
     async def test_enough_recent_matches_skip_the_older_pass(self):
         conn = FakeConnection(base_rules(text_recent=[999, 998, 997], text_older=[5]))
@@ -248,7 +404,8 @@ class NewestTextMatchTests(unittest.IsolatedAsyncioTestCase):
             scope={}, need=10, enough=3, upper_id=1000, window=200,
         )
         self.assertEqual(ids, [999, 998, 997])
-        self.assertFalse([sql for sql in conn.sql("fetch") if "OFFSET 0" in sql])
+        self.assertEqual(len(conn.sql("fetch")), 1)
+        self.assertFalse([sql for sql in conn.sql("fetch") if "EXPLAIN" in sql or "(id + 0)" in sql])
 
     async def test_unknown_tsquery_function_is_refused(self):
         with self.assertRaises(ValueError):
@@ -329,7 +486,7 @@ class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
         vector_call = [(sql, args) for kind, sql, args in conn.calls if kind == "fetch" and "<=> $1::VECTOR" in sql][0]
         self.assertIn("(embedding <=> $1::VECTOR) + 0", vector_call[0])
         self.assertEqual(vector_call[1][-2:], (900, 1000))
-        self.assertFalse([sql for sql in conn.sql("fetch") if "OFFSET 0" in sql])
+        self.assertFalse([sql for sql in conn.sql("fetch") if "EXPLAIN" in sql], "a delta reads no older rows")
         stored = [args for kind, sql, args in conn.calls if kind == "execute" and "INSERT INTO agent_memory_search_cache" in sql]
         self.assertEqual(stored[0][1:4], (50, 0, 1000))
         self.assertTrue(stored[0][6], "a delta refresh counts as a hit")
@@ -397,15 +554,40 @@ class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GrepTests(unittest.IsolatedAsyncioTestCase):
-    async def test_full_text_grep_ranks_only_the_newest_pool(self):
-        conn = FakeConnection(base_rules(text_recent=[990, 980], score_rows=[scored(990, 0.4), scored(980, 0.2)]))
-        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)):
+    async def test_full_text_grep_ranks_the_newest_and_the_older_matches(self):
+        conn = FakeConnection(base_rules(max_id=100_000, text_recent=[990, 980], text_older=[500, 100],
+                                         score_rows=[scored(990, 0.4), scored(100, 0.2)]))
+        stderr = io.StringIO()
+        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)), redirect_stderr(stderr):
             rows = await agent_memory.grep_events_async("memory", limit=2, all_spaces=True)
-        self.assertEqual([row["id"] for row in rows], [990, 980])
+        self.assertEqual([row["id"] for row in rows], [990, 100])
         rank_call = [(sql, args) for kind, sql, args in conn.calls if kind == "fetch" and "AS score" in sql][0]
         self.assertIn("WHERE e.id = ANY($2::BIGINT[])", rank_call[0])
         self.assertIn("websearch_to_tsquery('english', $1)", rank_call[0])
-        self.assertEqual(rank_call[1][1], [990, 980])
+        self.assertEqual(rank_call[1][1], [990, 980, 500, 100])
+        self.assertEqual(stderr.getvalue(), "", "every older match was read: no note")
+
+    async def test_a_sampled_history_gets_a_note_and_a_timeout_gets_the_budget_warning(self):
+        conn = FakeConnection(base_rules(max_id=2_550_000, text_recent=[2_549_000], plan=explain_plan(225_731.0, 90_508),
+                                         text_windows=range(2_500_000, 0, -2_500), score_rows=[scored(900_000, 0.3)]))
+        stderr = io.StringIO()
+        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)), redirect_stderr(stderr):
+            rows = await agent_memory.grep_events_async("session binding", limit=25, all_spaces=True)
+        self.assertEqual([row["id"] for row in rows], [900_000])
+        # 1,000 matches in 12 windows of 2,348 ids, over 2.53M ids.
+        self.assertIn("about 89,793 older rows match", stderr.getvalue())
+        self.assertFalse([sql for sql in conn.sql("fetch") if "(id + 0)" in sql and "EXPLAIN" not in sql])
+        self.assertIn("a sample spread over the whole history", stderr.getvalue())
+        self.assertNotIn("budget ran out", stderr.getvalue())
+
+        rules = base_rules(max_id=100_000, text_older=[300], score_rows=[scored(300, 0.3)])
+        rules.insert(1, ("id > $2 AND id <= $3 AND search_vector", asyncpg.QueryCanceledError("statement timeout")))
+        conn = FakeConnection(rules)
+        stderr = io.StringIO()
+        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)), redirect_stderr(stderr):
+            rows = await agent_memory.grep_events_async("binding", limit=5, all_spaces=True)
+        self.assertEqual([row["id"] for row in rows], [300], "the history still answers after a stall")
+        self.assertIn("budget ran out", stderr.getvalue())
 
     async def test_contains_walks_newest_slices_and_stops_when_full(self):
         slices = []
@@ -430,6 +612,74 @@ class GrepTests(unittest.IsolatedAsyncioTestCase):
         sql = [sql for sql in conn.sql("fetch") if "ILIKE" in sql][0]
         self.assertIn("id > $2 AND id <= $3 AND content ILIKE '%' || $1 || '%'", sql)
         self.assertIn("ORDER BY id DESC LIMIT $4", sql)
+
+    async def test_contains_over_prompts_reads_the_prompt_index_in_one_pass(self):
+        rules = [
+            ("COALESCE(max(id), 0)", 2_550_000),
+            ("content ILIKE", lambda args: [{"id": i} for i in range(2_500_000, 0, -1000)]),
+            ("AS score", lambda args: [scored(i, 0.3) for i in list(args[1])[:args[2]]]),
+        ]
+        conn = FakeConnection(rules)
+        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)):
+            rows = await agent_memory.grep_events_async(
+                "binding", limit=5, all_spaces=True, agent="ClaudeCode", event_type="user_prompt", contains=True)
+        self.assertEqual(len(rows), 5)
+        substring = [(sql, args) for kind, sql, args in conn.calls if kind == "fetch" and "ILIKE" in sql]
+        self.assertEqual(len(substring), 1, "no slice walk")
+        sql, args = substring[0]
+        self.assertIn("WHERE agent = $5 AND event_type = 'user_prompt' AND id > $2 AND id <= $3 AND content ILIKE", sql)
+        self.assertEqual(args, ("binding", 0, 2_550_000, 20000, "ClaudeCode"))
+        self.assertEqual([sql for sql in conn.sql("execute") if "enable_" in sql], [
+            "SELECT set_config('enable_seqscan', 'off', true)", "SELECT set_config('enable_indexscan', 'off', true)",
+            "SELECT set_config('enable_seqscan', 'on', true)", "SELECT set_config('enable_indexscan', 'on', true)",
+        ])
+        # The full-text pool size (20 x limit, at least 200), spread from the newest to the oldest.
+        pool = [args for kind, sql, args in conn.calls if kind == "fetch" and "AS score" in sql][0][1]
+        self.assertEqual(len(pool), 200)
+        self.assertEqual((pool[0], pool[-1]), (2_500_000, 1_000))
+
+    async def test_contains_over_prompts_falls_back_to_the_slice_walk_after_a_timeout(self):
+        slices = []
+
+        def substring(args):
+            if args[3] == 20000:   # the one pass over the prompt index
+                raise asyncpg.QueryCanceledError("statement timeout")
+            slices.append(args[1:4])
+            return [{"id": i} for i in range(args[2], args[2] - 100, -1)][:args[3]]
+
+        rules = [
+            ("COALESCE(max(id), 0)", 100_000),
+            ("content ILIKE", substring),
+            ("AS score", lambda args: [scored(i, 0.3) for i in list(args[1])[:args[2]]]),
+        ]
+        conn = FakeConnection(rules)
+        stderr = io.StringIO()
+        with patch.object(agent_memory, "connect", AsyncMock(return_value=conn)), redirect_stderr(stderr):
+            rows = await agent_memory.grep_events_async(
+                "the", limit=5, all_spaces=True, event_type="user_prompt", contains=True)
+        # The newest matches still come back: 200 (the prompt pool) from the two newest 20k-id slices.
+        self.assertEqual(slices, [(80000, 100000, 200), (60000, 80000, 100)])
+        self.assertEqual(len(rows), 5)
+        self.assertIn("budget ran out", stderr.getvalue())
+
+
+class PoolHelperTests(unittest.TestCase):
+    def test_spread_keeps_the_newest_and_the_oldest(self):
+        ids = list(range(100, 0, -1))
+        self.assertEqual(agent_memory.spread_ids(ids, 4), [100, 67, 34, 1])
+        self.assertEqual(agent_memory.spread_ids(ids, 1), [100])
+        self.assertEqual(agent_memory.spread_ids(ids, 0), [])
+        self.assertEqual(agent_memory.spread_ids([5, 3], 10), [5, 3])
+        picked = agent_memory.spread_ids(list(range(2530, 0, -1)), 499)
+        self.assertEqual(len(set(picked)), 499)
+        self.assertEqual(picked, sorted(picked, reverse=True))
+
+    def test_plan_estimates_read_the_bitmap_input_before_filters(self):
+        plan = explain_plan(225_731.25, 90_508)[0][0]
+        self.assertEqual(agent_memory.plan_estimates(plan), (225_731.25, 90_508.0))
+        self.assertEqual(agent_memory.plan_estimates(json.dumps(plan)), (225_731.25, 90_508.0))
+        seq = [{"Plan": {"Node Type": "Seq Scan", "Total Cost": 9.5, "Plan Rows": 40}}]
+        self.assertEqual(agent_memory.plan_estimates(seq), (9.5, 40.0))
 
 
 def audit_row(row_id):

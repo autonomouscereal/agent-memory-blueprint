@@ -11,9 +11,12 @@ own "live-test/<run>" spaces (it never deletes). Example:
         python -m unittest test_search_live
 """
 import asyncio
+import io
 import os
 import unittest
 import uuid
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 import agent_memory
 
@@ -24,6 +27,13 @@ async def add(space, content, **kwargs):
     return await agent_memory.add_event_async(
         agent="LiveTest", event_type="note", space=space, memory_kind="note", source="test_search_live",
         content=content, index_entities=False, **kwargs,
+    )
+
+
+async def add_prompt(space, content):
+    return await agent_memory.add_event_async(
+        agent="LiveTest", event_type="user_prompt", space=space, memory_kind="prompt", source="test_search_live",
+        content=content, index_entities=False,
     )
 
 
@@ -188,6 +198,80 @@ class LiveSearchCacheTests(unittest.IsolatedAsyncioTestCase):
         rows = await agent_memory.grep_events_async("Broken pipe", space=self.space_a, limit=5, contains=True)
         self.assertEqual(len(rows), 1)
         self.assertIn("Broken pipe", rows[0]["content"])
+
+    async def test_prompt_partial_indexes_serve_prompt_greps(self):
+        names = [agent_memory.PROMPT_TEXT_INDEX, agent_memory.PROMPT_TRIGRAM_INDEX]
+        conn = await agent_memory.connect()
+        try:
+            found = {row["relname"]: row for row in await conn.fetch(
+                """
+                SELECT c.relname, i.indisvalid, c.reloptions, pg_get_expr(i.indpred, i.indrelid) AS predicate
+                FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                WHERE c.relname = ANY($1::TEXT[])
+                """,
+                names,
+            )}
+            async with conn.transaction():
+                await conn.execute("SET LOCAL enable_seqscan = off")
+                await conn.execute("SET LOCAL enable_indexscan = off")
+                plan = "\n".join(row[0] for row in await conn.fetch(
+                    "EXPLAIN SELECT id FROM agent_memory_events WHERE event_type = 'user_prompt' "
+                    "AND search_vector @@ websearch_to_tsquery('english', 'binding')"))
+        finally:
+            await conn.close()
+        self.assertEqual(set(found), set(names))
+        for row in found.values():
+            self.assertTrue(row["indisvalid"])
+            self.assertIn("fastupdate=off", row["reloptions"])
+            self.assertIn("user_prompt", row["predicate"])
+        self.assertIn(agent_memory.PROMPT_TEXT_INDEX, plan)
+        await add_prompt(self.space_a, f"{self.marker} keep the session binding as it is")
+        await add(self.space_a, f"{self.marker} session binding in a note")
+        rows = await agent_memory.grep_events_async(
+            f"{self.marker} binding", space=self.space_a, event_type="user_prompt", limit=5)
+        self.assertEqual([row["event_type"] for row in rows], ["user_prompt"])
+        rows = await agent_memory.grep_events_async(
+            f"{self.marker} binding", all_spaces=True, agent="LiveTest", event_type="user_prompt", limit=5)
+        self.assertEqual([row["event_type"] for row in rows], ["user_prompt"])
+        rows = await agent_memory.grep_events_async(
+            "session binding as", space=self.space_a, event_type="user_prompt", limit=5, contains=True)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("keep the session binding", rows[0]["content"])
+
+    async def test_grep_reaches_rows_older_than_the_newest_window(self):
+        old_ids = [(await add(self.space_b, f"{self.marker} archaeology note {n}"))["id"] for n in range(3)]
+        conn = await agent_memory.connect()
+        try:
+            # 1,100 newer rows push the three out of a 1,000-id newest window.
+            await conn.execute(
+                """
+                INSERT INTO agent_memory_events (event_uid, space, agent, event_type, content)
+                SELECT md5($1 || g::text), $2, 'LiveTest', 'note', 'filler row ' || g::text
+                FROM generate_series(1, 1100) AS g
+                """,
+                self.marker, self.space_a,
+            )
+        finally:
+            await conn.close()
+        query = f"{self.marker} archaeology"
+        with patch.dict(os.environ, {"AGENT_MEMORY_SEARCH_RECENT_WINDOW": "1000"}):
+            rows = await agent_memory.grep_events_async(query, all_spaces=True, limit=5)
+            self.assertEqual(sorted(row["id"] for row in rows), sorted(old_ids), "every older match, read in full")
+            # Priced too dear to read in full: the windows over the history (real SQL) find them too.
+            stderr = io.StringIO()
+            with patch.object(agent_memory, "plan_estimates", return_value=(1e9, 3.0)), redirect_stderr(stderr):
+                rows = await agent_memory.grep_events_async(query, all_spaces=True, limit=5)
+            # Three estimated matches make the windows wide enough to meet: every
+            # older id is read, so no sample note.
+            self.assertEqual(sorted(row["id"] for row in rows), sorted(old_ids), "windows over the history")
+            self.assertEqual(stderr.getvalue(), "")
+            # A million estimated matches make 12 one-id windows that find
+            # almost nothing; that projects to a full pass, which runs.
+            stderr = io.StringIO()
+            with patch.object(agent_memory, "plan_estimates", return_value=(1e9, 1e6)), redirect_stderr(stderr):
+                rows = await agent_memory.grep_events_async(query, all_spaces=True, limit=5)
+        self.assertEqual(sorted(row["id"] for row in rows), sorted(old_ids), "full pass after the windows")
+        self.assertEqual(stderr.getvalue(), "")
 
 
 async def space_counts(*spaces):

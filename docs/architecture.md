@@ -21,8 +21,11 @@ through `asyncpg`. `agent_memory.py init` creates and migrates the schema;
 | `agent_memory_space_search_state` | Per-space insert and mutation counters, kept by row triggers on `agent_memory_events`. Cache entries are validated against these, so one space's writes leave other spaces' cached searches valid. |
 
 Indexes: HNSW on `embedding` (cosine), GIN on `search_vector`, GIN trigram on
-`content`, GIN on `tags`, B-tree on `(space, created_at)` and friends, and a
-partial GIN on `metadata->'identity'` for model/harness filters.
+`content`, GIN on `tags`, B-tree on `(space, created_at)` and friends, a
+partial GIN on `metadata->'identity'` for model/harness filters, and partial
+GINs on `search_vector` and trigram `content` over `event_type = 'user_prompt'`
+(what people typed, under 2% of rows), so prompt searches never visit the tool
+output rows that share their words.
 
 ## Write path (hooks)
 
@@ -63,12 +66,20 @@ lifecycle event. It reads the hook JSON from stdin.
 1. **Candidates.** Each source is a separate query with its own statement
    timeout. A source that runs out of time is skipped, and the search answers
    from the others; such an answer is not cached.
-   - Full text: the newest 1,000 matches, then the best 400 of those by
+   - Full text: up to 1,000 matches, then the best 400 of those by
      `ts_rank_cd`. Ranking every match is what used to time out: a common word
      matches 170k+ rows, and ranking reads each row's TOASTed `tsvector`. The
-     newest matches come from the newest 20k ids first (a backward primary-key
-     walk that stops early); older rows are read through the GIN index alone
-     only when that window holds fewer than 400.
+     matches come from the newest 20k ids first; older rows are read only when
+     that window holds fewer than 400. Reading every older match used to time
+     out as well, since each costs a heap visit (100k+ for "session binding"),
+     so the planner prices that pass first (`EXPLAIN`, under 10 ms). A cheap
+     pass runs, thinned evenly to the pool size; a dear one is replaced by 12
+     narrow id windows spread over the history in one bitmap query, each
+     sized from the estimate so together they hold about twice the pool.
+     The planner prices every word missing from its statistics at one
+     default (11,847 rows on 12-22, whether the word has 106 matches or
+     11k), so when the windows' matches project to at most 20,000 over the
+     whole history the full pass runs after all.
    - Vector: up to 400 HNSW nearest neighbours, filtered by space, agent,
      event type, kind and tags, with pgvector's relaxed iterative scan and a
      tuple cap for filtered scans.
@@ -112,11 +123,16 @@ A cache entry stores its space's counts (summed over all spaces for
 The global `agent_memory_search_state` revision is still maintained for older
 clients; new code does not read it.
 
-`grep` is the audit tool, with no vector scoring. Full-text mode ranks the
-newest matches the same way search does. `--contains` (ILIKE) walks 20k-id
-slices from the newest and stops when it has enough matches or its budget runs
-out; it prints a note on stderr when the budget ran out first. Use it for exact
-error strings, IDs and paths.
+`grep` is the audit tool, with no vector scoring. Full-text mode ranks a pool
+of the newest matches together with older ones from the whole history (read
+in full or from the windows above), so a word the newest rows repeat still
+finds what was said months ago; stderr says when the older ones were a sample.
+`--contains` (ILIKE) walks 20k-id slices from the newest and stops when it has
+enough matches or its budget runs out. With `--event-type user_prompt` both
+modes read the prompt indexes instead: one pass over every prompt, however
+old (a `--contains` pass that times out falls back to the slices). Either
+mode prints a note on stderr when the budget ran out first. Use it
+for exact error strings, IDs and paths.
 
 `trace --event-id N` hydrates the full archived payload for a search hit and
 verifies its SHA-256, character count and byte count on the way out.
